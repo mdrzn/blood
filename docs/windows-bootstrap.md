@@ -9,9 +9,8 @@ program: no MinGW, no POSIX layer, no C shims.
 | Desktop apps with `pkg/ui`, the full test suites, the C ABI proofs | Passed on an earlier compiler. Not run again since its store was rewritten. |
 | Windows on ARM64 | Cross-compiles. On one laptop, 0.0.22 [passed the ABI checks and built Blood](https://github.com/anomalyco/blood/issues/3610). Not run in CI. |
 
-If the [latest release](https://github.com/anomalyco/blood/releases/latest) has a
-`blood-<version>-windows-x86_64.zip`, [install it from a release](#install-it). Otherwise, build
-Blood yourself.
+[Install](#install-it) the [latest](https://github.com/anomalyco/blood/releases/latest)
+`blood-<version>-windows-x86_64.zip` if available, or build from source.
 
 ## What you need
 
@@ -31,25 +30,24 @@ Blood yourself.
 
 ## Build it from source
 
-The first compiler comes from a machine that already runs Blood.
-
-1. On macOS, Linux or WSL2, write the compiler's LLVM IR from a checkout. No Clang is needed there;
-   `bootstrap.ps1` runs it on Windows:
+1. Use Blood on macOS, Linux or WSL2 to emit LLVM IR. Only Windows needs Clang.
+   In WSL2, keep sources under `~/src` for [faster tests](https://github.com/anomalyco/blood/issues/5125).
+   Moving only `BLOOD_DB` still leaves source reads on `/mnt/c`.
 
    ```sh
    blood load --stage-only .
    blood build blood.drive.main --emit-ir --target x86_64-pc-windows-msvc -o ir-win
    ```
 
-2. Copy `ir-win` to Windows. Open Visual Studio's x64 Native Tools prompt (its plain developer prompts
-   target 32-bit x86), start `powershell`, and build the first compiler:
+2. Copy `ir-win` to Windows. Start `powershell` in Visual Studio’s x64 Native Tools prompt
+   (the default prompt targets x86) and build the seed compiler.
 
    ```powershell
    powershell -File ir-win\bootstrap.ps1
    $seed = (Resolve-Path .\ir-win\blood0.exe).Path
    ```
 
-3. In a Windows checkout, build the real compiler, `bdev`, and its standard library:
+3. Build the compiler, `bdev` and `std` in a Windows checkout.
 
    ```powershell
    & $seed load --stage-only .

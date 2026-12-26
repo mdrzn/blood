@@ -1784,6 +1784,43 @@ priv fn DirFdTrailingSep.link_bytes_errno(
     }
 }
 
+@target(os: "windows")
+test "Windows link rejects trailing separators without creating a hard link" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("win_link")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("source")?
+        let link = dir.join("link")?
+        std.sys.Fs.write(file, b"keep")?
+
+        for suffix in ["/", "\\", "//"] {
+            let dst = "$link$suffix"
+            assert DirFdTrailingSep.link_bytes_errno(file, dst) == std.os.ENOENT
+            assert (try std.os.link(file, dst)) is .Err(std.os.Errno { code }) && code == std.os.ENOENT
+            assert !std.sys.Fs.exists(link)?
+            let src = "$file$suffix"
+            assert (try std.os.link(src, link)) is .Err(std.os.Errno { code }) && code == std.os.ENOTDIR
+            assert !std.sys.Fs.exists(link)?
+        }
+        let base = dir.path()
+        assert (try std.os.link("$base/", link)) is .Err(std.os.Errno { code }) && code == std.os.EPERM
+        assert (try std.os.link(file, "$base/")) is .Err(std.os.Errno { code }) && code == std.os.EEXIST
+        std.os.link(file, link)?
+        assert std.sys.Fs.lstat(file)?.nlink == 2
+        assert std.sys.Fs.read_text(link)? == "keep"
+
+        // Exercise both sides of the scratch buffer limit.
+        let segment = std.text.repeat("x", 140)
+        let deep = dir.join("$segment/$segment")?
+        std.sys.Fs.make_dir_all(deep)?
+        let long = "$deep/long"
+        assert (try std.os.link(file, "$long/")) is .Err(std.os.Errno { code }) && code == std.os.ENOENT
+        std.os.link(file, long)?
+        std.os.link(long, dir.join("short")?)?
+        assert std.sys.Fs.lstat(file)?.nlink == 4
+    }
+}
+
 test "Windows DirFd operations enforce trailing directory suffixes on files, dirs, and links" {
     if !(std.os.target() is .Windows) { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {

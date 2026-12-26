@@ -801,28 +801,15 @@ pub fn std.rt.win_link(from: str, to: str) fails { std.os.Errno } {
         let to_stk: std.sys.WinWideScratch = std.sys.WinWideScratch { units: [0u16; 272] }
         let to_heap: Vec<u16> = Vec.new()
         let to_enc: std.sys.WinWideEncoded = win_encode_path_errno(to, mut to_stk, mut to_heap)?
-        let from_ptr: u64 = match from_enc.storage {
-            std.sys.WinWideStorage.Stack => win_wide_scratch_addr(from_stk),
-            std.sys.WinWideStorage.Heap => win_fs_u16_ptr(from_heap.view_of()),
+        let old_w: [u16] = match from_enc.storage {
+            .Stack => from_stk.units[0..from_enc.len + 1],
+            .Heap => from_heap.view_of(),
         }
-        let to_ptr: u64 = match to_enc.storage {
-            std.sys.WinWideStorage.Stack => win_wide_scratch_addr(to_stk),
-            std.sys.WinWideStorage.Heap => win_fs_u16_ptr(to_heap.view_of()),
+        let new_w: [u16] = match to_enc.storage {
+            .Stack => to_stk.units[0..to_enc.len + 1],
+            .Heap => to_heap.view_of(),
         }
-        let ok: i32 = provide { WinFsSys } {
-            WinFsSys.create_hard_link_w(std.rt.win_opt_ptr(to_ptr), std.rt.win_opt_ptr(from_ptr), Option.None)
-        }
-        let gle: u32 = if ok == 0 {
-            provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
-        } else {
-            0u32
-        }
-        let from_nul_ok: bool = win_wide_keep_alive_nul(from_enc, from_stk, from_heap.view_of())
-        let to_nul_ok: bool = win_wide_keep_alive_nul(to_enc, to_stk, to_heap.view_of())
-        if !from_nul_ok || !to_nul_ok { fail std.os.Errno { code: std.os.EINVAL } }
-        if ok == 0 {
-            fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
-        }
+        win_link_wide(old_w, new_w)?
     } else {
         if from.len == 0u64 || to.len == 0u64 { fail std.os.Errno { code: std.os.ENOENT } }
         if std.text.find_byte_in(from, 0u64, from.len, 0u8) < from.len
@@ -839,21 +826,28 @@ pub fn std.rt.win_link_at(old_dir: i32, old_rel: [u8], new_dir: i32, new_rel: [u
     if old_rel.len == 0u64 || new_rel.len == 0u64 { fail std.os.Errno { code: std.os.ENOENT } }
     let old_w: Vec<u16> = win_resolve_at_wide_path(old_dir, old_rel)?
     let new_w: Vec<u16> = win_resolve_at_wide_path(new_dir, new_rel)?
+    win_link_wide(old_w.view_of(), new_w.view_of())?
+}
+
+/// Both paths include their terminating NUL. Keep the slices live through the Win32 call.
+priv fn win_link_wide(old_w: [u16], new_w: [u16]) fails { std.os.Errno } {
     if std.os.target() is .Windows {
         // CreateHardLinkW opens the source with FILE_OPEN_REPARSE_POINT and no FILE_DIRECTORY_FILE,
         // and strips a trailing backslash on the destination instead of failing.
-        let (old_trimmed, old_trail) = win_rename_trim_trailing_sep(old_w.view_of(), old_w.len())
+        let (old_trimmed, old_trail) = win_rename_trim_trailing_sep(old_w, old_w.len())
         if old_trail is .Present {
-            win_wide_probe_trailing_dir(old_w.view_of(), old_trimmed)?
+            win_wide_probe_trailing_dir(old_w, old_trimmed)?
             fail std.os.Errno { code: std.os.EPERM }
         }
-        let (new_trimmed, new_trail) = win_rename_trim_trailing_sep(new_w.view_of(), new_w.len())
+        let (new_trimmed, new_trail) = win_rename_trim_trailing_sep(new_w, new_w.len())
         if new_trail is .Present {
-            win_wide_probe_trailing_dir(new_w.view_of(), new_trimmed)?
+            win_wide_probe_trailing_dir(new_w, new_trimmed)?
             fail std.os.Errno { code: std.os.EEXIST }
         }
         let ok: i32 = provide { WinFsSys } {
-            WinFsSys.create_hard_link_w(std.rt.win_opt_ptr(win_fs_u16_ptr(new_w.view_of())), std.rt.win_opt_ptr(win_fs_u16_ptr(old_w.view_of())), Option.None)
+            WinFsSys.create_hard_link_w(
+                std.rt.win_opt_ptr(win_fs_u16_ptr(new_w)), std.rt.win_opt_ptr(win_fs_u16_ptr(old_w)), .None,
+            )
         }
         let gle: u32 = if ok == 0 {
             provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }

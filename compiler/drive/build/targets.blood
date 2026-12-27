@@ -663,6 +663,69 @@ priv fn qv2_is_strict_ancestor(flavor: std.path.PathFlavor, ancestor: str, desce
     }
 }
 
+priv enum BuildWrite {
+    File { path: str, id: Option<std.sys.FileId> }
+    NativeTree(str)
+}
+
+priv fn BuildWrite.overlaps(
+    write: BuildWrite, root: str, cache: Option<str>, stats: StatCacheV3, rel: str,
+) -> bool needs { std.sys.Fs } {
+    // Capture has just checked the local sources. Reuse those observations on POSIX to avoid
+    // another stat per file on warm builds. Windows needs all 128 bits of the file number.
+    if write is .File { id: .Some(id), .. } && !std.os.windows() &&
+        stats.sources.get_view_str(rel) is .Some(row)
+    {
+        return id.dev == row.observed.dev && id.low == row.observed.ino
+    }
+    let .Some(input) = k2_scope_disk_path(root, rel, cache) else { return false }
+    match write {
+        .File { path, id } => {
+            if id is .Some(dest) && qv2_output_file_id(input, false) is .Some(src) { return dest == src }
+            qv2_header_output_collision(path, input)
+        }
+        .NativeTree(dir) => {
+            let flavor = std.path.host_flavor()
+            let cwd: Option<Option<str>> = .None
+            qv2_is_strict_ancestor(flavor, dir, qv2_resolve_output_path(flavor, input, mut cwd))
+        }
+    }
+}
+
+/// Check the actual checkout inputs before using a finished product or starting compilation.
+/// Resolve the output first so a missing segment followed by '..' cannot hide an existing file.
+priv fn qv2_output_input_refusal(
+    root: str, program: blood.drive_core.PkgProgram, stats: StatCacheV3, flag: str, out: str, emit_ir: bool,
+) -> Option<str> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let cwd: Option<Option<str>> = .None
+    let path = qv2_resolve_output_path(flavor, out, mut cwd)
+    let .Ok(st) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) else { return .None }
+    let write = if emit_ir && st.kind is .Dir {
+        // IR export clears the native subtree even when there are no C sources.
+        let native = std.path.join(path, "native")
+        let .Ok(tree) = try std.sys.Fs.stat(native) else { return .None }
+        if !(tree.kind is .Dir) { return .None }
+        BuildWrite.NativeTree(native)
+    } else if st.kind is .File {
+        BuildWrite.File { path, id: st.file_id() }
+    } else { return .None }
+    for file in program.files {
+        if !write.overlaps(root, program.package_cache, stats, file.path) { continue }
+        let pkg = blood.ingest.pkg_id_of_path(program.pkgs, file.path)
+        let owner = if program.names.get_view(pkg) is .Some(name) { " of package '$name'" } else { "" }
+        return .Some("$flag '$out' would overwrite '${file.path}', a source file$owner")
+    }
+    let manifests = checkout_manifest_paths(program)
+    for rel in program.nested_manifests { manifests.push(rel.clone()) }
+    for rel in manifests {
+        if !write.overlaps(root, program.package_cache, stats, rel) { continue }
+        let kind = if rel == "package.lock" { "lockfile" } else { "manifest" }
+        return .Some("$flag '$out' would overwrite $kind '$rel'")
+    }
+    .None
+}
+
 /// Whether `header` collides with or has a strict ancestor/descendant overlap (in either direction)
 /// with `out` or any managed sidecar destination published or retired beside `out`.
 priv fn qv2_header_overlaps_outputs(

@@ -573,6 +573,110 @@ test "a native @c_fn leaves the same-named extern import intact on wasm" {
     }
 }
 
+test "build refuses to overwrite a source file through an output alias" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "build-source-output")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        let src = "namespace app\npub fn main() -> u8 { 0 }\n"
+        tgt_app(root, [("main.blood", src.clone())])?
+        let main = "$root/main.blood"
+        let paths: Vec<str> = [main.clone(), "$root/./main.blood", "$root/missing/../main.blood"]
+        if !(std.os.target() is .Windows | .Wasm) {
+            std.sys.Fs.symlink(root, "$dir/alias")?
+            paths.push("$dir/alias/main.blood")
+            std.sys.Fs.symlink(main, "$dir/link")?
+            paths.push("$dir/link")
+            std.sys.Fs.link_os(std.path.OsPath.from_str(main), std.path.OsPath.from_str("$dir/hard"))?
+            paths.push("$dir/hard")
+            paths.push(std.path.relative(std.path.resolve(".")?, main))
+        }
+        for path in paths {
+            let cmd = Command.Build { entry: "app.main", out: path.clone() }
+            let run = tgt_run(tgt_inv("$dir/db", cmd), root)?
+            assert run.code == 2
+            assert run.text.contains("-o")
+            assert run.text.contains(path)
+            assert run.text.contains("main.blood")
+            assert run.text.contains("source file of package 'app'")
+            assert tgt_read(main)? == src
+        }
+        assert !std.sys.Fs.exists("$root/missing")?
+
+        let manifest = "$root/package.blood"
+        let original = tgt_read(manifest)?
+        let archive = Command.Build { entry: "app", kind: .StaticLib, target: "x86_64-unknown-linux-gnu", out: manifest.clone() }
+        let run = tgt_run(CliInvocation { format: .Json, ..tgt_inv("$dir/db", archive) }, root)?
+        assert run.code == 2
+        let doc = std.json.decode<V2HostRefusal>(run.text.trim())?
+        assert doc.error == "host_refused"
+        assert doc.message.contains("package.blood")
+        assert tgt_read(manifest)? == original
+    }
+}
+
+test "build refuses to overwrite workspace inputs with a library or header" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "build-workspace-output")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ws"
+        let db = "$dir/db"
+        let lib = "$dir/libapp.so"
+        tgt_lib_app("$root/app", ["answer"], [("lib.blood", "namespace app\n@export(\"answer\") pub fn answer() -> i32 { 42 }\n")])?
+        let inputs = [
+            ("workspace.blood", r#"Workspace { members: ["app", "other"] }"#),
+            ("package.lock", blood.drive_core.render_package_lock(blood.drive_core.PackageLock {})),
+            ("other/package.blood", r#"Package { name: "spare", src: "src" }"#),
+            ("other/src/value.\u{1FA78}", "namespace spare\npub fn value() -> u8 { 1 }\n"),
+        ]
+        for (rel, text) in inputs { tgt_write("$root/$rel", text)? }
+        for (rel, text) in inputs {
+            let path = "$root/$rel"
+            let cmd = Command.Build { entry: "app", kind: .CDylib, out: lib.clone(), emit_header: .Some(path.clone()) }
+            let run = tgt_run(tgt_inv(db, cmd), root)?
+            assert run.code == 2
+            assert run.text.contains("--emit-header")
+            assert run.text.contains(rel)
+            if rel.starts_with("other/src/") { assert run.text.contains("package 'spare'") }
+            assert tgt_read(path)? == text
+            assert !std.sys.Fs.exists(lib)?
+        }
+        let path = "$root/app/package.blood"
+        let original = tgt_read(path)?
+        let cmd = Command.Build { entry: "app", kind: .CDylib, out: path.clone() }
+        let run = tgt_run(tgt_inv(db, cmd), root)?
+        assert run.code == 2
+        assert run.text.contains("manifest")
+        assert run.text.contains("app/package.blood")
+        assert tgt_read(path)? == original
+        // A distinct output with a source filename outside the package remains valid, even warm.
+        let other = Command.Build { entry: "app", kind: .CDylib, out: "$dir/lib.blood" }
+        let inv = tgt_inv(db, other)
+        assert tgt_run(inv, root)?.code == 0
+        assert std.sys.Fs.exists("$dir/lib.blood")?
+        assert tgt_run(inv, root)?.code == 0
+    }
+}
+
+test "build refuses to overwrite inputs when exporting IR" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "build-ir-output")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        let src = "namespace app\npub fn main() -> u8 { 0 }\n"
+        let path = "$root/native/main.blood"
+        tgt_app(root, [("native/main.blood", src.clone())])?
+        for out in [root.clone(), path.clone()] {
+            let cmd = Command.Build { entry: "app.main", emit_ir: true, out: out.clone() }
+            let run = tgt_run(tgt_inv("$dir/db", cmd), root)?
+            assert run.code == 2
+            assert run.text.contains("native/main.blood")
+            assert tgt_read(path)? == src
+            assert !std.sys.Fs.exists("$root/MANIFEST.txt")?
+        }
+    }
+}
+
 test "K2 --emit-header refuses an alias only visible after linking without overwriting the library" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "b2-header-alias")?

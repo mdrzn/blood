@@ -1,5 +1,14 @@
 namespace blood.drive;
 
+/// Local manifests discovery probes, including optional root files that may be absent.
+priv fn checkout_manifest_paths(program: blood.drive_core.PkgProgram) -> Vec<str> {
+    let paths: Vec<str> = ["workspace.blood", "package.blood", "package.lock"]
+    for dir in program.member_dirs {
+        if dir != "" && dir != "." { paths.push("$dir/package.blood") }
+    }
+    paths
+}
+
 priv fn qv2_backslash_is_sep(system: bool, flavor: std.path.PathFlavor) -> bool {
     !system || flavor is .Windows
 }

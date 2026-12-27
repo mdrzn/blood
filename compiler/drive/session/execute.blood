@@ -989,6 +989,16 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
     let discover_ns = blood.drive_core.advance_span(mut prof, mut phase, .Read)
     request.upstream = query_std_upstream(lib)
     let capture = query_v2_capture_profiled(mut disk, root, program, mut stats, read_stats, mut prof)
+    if cmd is .Build { out, emit_header, emit_ir, .. } {
+        let refusal = qv2_output_input_refusal(root, program, stats, "-o", out, emit_ir)
+        if refusal is .None && emit_header is .Some(path) {
+            refusal = qv2_output_input_refusal(root, program, stats, "--emit-header", path, false)
+        }
+        if refusal is .Some(why) {
+            qv2_put_resident_opt_session(mut resident, move frozen_owner)
+            return qv2_host_refused(HostRefusal { text: why }, fmt, 2)
+        }
+    }
     if opts.script_source is .Some(s) { script_source_apply_default_ns(s, mut capture) }
     let read_ns = blood.drive_core.advance_span(mut prof, mut phase, .OpenStore)
     // A staged-only head without a workspace or `selected-build` seal can only write

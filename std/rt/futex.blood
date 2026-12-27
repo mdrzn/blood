@@ -378,6 +378,15 @@ priv fn fallback_sleep_ns(ns: u64) {
     }
 }
 
+/// Keep long waits at the default timer resolution. Leave about one Windows tick
+/// for the final wait, using a single short wait when within two ticks of expiry.
+priv const WIN_WAIT_TICK_NS: u64 = 16_000_000
+
+@overflow(trap)
+priv fn win_wait_slice_ns(rem: u64) -> u64 {
+    if rem > 2 * WIN_WAIT_TICK_NS { rem - WIN_WAIT_TICK_NS } else { rem }
+}
+
 /// Issues one platform-native timed wait for `chunk_ns > 0` nanoseconds, a slice from
 /// [[native_wait_chunk_ns]], returning its classified outcome.
 @overflow(trap)
@@ -431,6 +440,11 @@ priv fn park_u32_timeout_since(addr: u64, expected: u32, timeout_ns: u64, min_la
     if std.rt.atomic_load_at<u32>(addr, std.sync.Ordering.Acquire) != expected { return }
     if std.os.target_os() == 3u8 { return }
     let start: WaitBudget = wait_budget_start(timeout_ns, std.rt.monotonic_ns(), min_last_now);
+    // Keep a successful request through the final slice, including any short
+    // retry if the OS timeout precedes the monotonic deadline. Wake and error
+    // paths release it too, after native_wait_once has read GetLastError.
+    let release: u64 = 0
+    defer { if std.os.target_os() == 2u8 { win_end_wait_period(release) } }
     loop (fallback: bool = false, backoff_ns: u64 = WAIT_FALLBACK_INIT_NS, budget: WaitBudget = start) {
         if std.rt.atomic_load_at<u32>(addr, std.sync.Ordering.Acquire) != expected { break }
         if budget.rem == 0u64 { break }
@@ -439,8 +453,12 @@ priv fn park_u32_timeout_since(addr: u64, expected: u32, timeout_ns: u64, min_la
             fallback_sleep_ns(sleep_ns);
             continue(true, next_backoff, wait_budget_charge(budget, std.rt.monotonic_ns(), sleep_ns))
         }
-        let chunk_ns: u64 = native_wait_chunk_ns(std.os.target_os(), budget.rem);
+        let slice = if std.os.target_os() == 2u8 { win_wait_slice_ns(budget.rem) } else { budget.rem }
+        let chunk_ns: u64 = native_wait_chunk_ns(std.os.target_os(), slice);
         let clamped: bool = chunk_ns < budget.rem;
+        if std.os.target_os() == 2u8 && !clamped && release == 0 {
+            release = win_begin_wait_period()
+        }
         let outcome: WaitOutcome = native_wait_once(addr, expected, chunk_ns);
         if std.rt.atomic_load_at<u32>(addr, std.sync.Ordering.Acquire) != expected { break }
         let after: WaitBudget = wait_budget_charge(budget, std.rt.monotonic_ns(), wait_outcome_slept_ns(outcome, chunk_ns));
@@ -463,6 +481,9 @@ priv fn park_u32_timeout_since(addr: u64, expected: u32, timeout_ns: u64, min_la
 /// Parks the calling thread while `*addr == expected` for up to `timeout_ns` nanoseconds with
 /// zero file descriptors (`WaitOnAddress` on Windows, `SYS_futex` on Linux, and
 /// `os_sync_wait_on_address_with_timeout` on Darwin, clamped to [[DARWIN_WAIT_MAX_NS]] per call).
+/// On Windows the final slice requests 1 ms timer resolution when available. This
+/// can affect other waits in the process (system-wide before Windows 10 2004) and
+/// ends when the wait returns. Scheduling delays can still extend the timeout.
 /// Persistent OS errors or an unrecognized Linux architecture drop into
 /// bounded exponential backoff sleeps (`100 us`..`10 ms`) instead of tight-looping. When the
 /// monotonic clock fails or stops, each sleep is charged as requested, so the wait still ends.

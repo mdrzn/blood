@@ -290,10 +290,17 @@ pub fn win_load_system_dll(dll_name: str) -> Result<u64, u32> {
         return .Err(0u32)
     }
     let wide: Vec<u16> = std.sys.utf8_to_utf16_nul(dll_name)
+    wink_load_system_dll_w(wide.view_of())
+}
+
+/// Internal path for a validated, NUL-terminated system DLL basename. Also used
+/// with a fixed UTF-16 literal by the allocation-free timed wait path.
+priv fn wink_load_system_dll_w(wide: [u16]) -> Result<u64, u32> {
+    if std.os.target_os() != 2u8 { return .Err(0u32) }
     let (hmod, err): (u64, u32) = provide { WinKernelSys } {
         WinKernelSys.set_last_error(0u32)
         let h: u64 = WinKernelSys.load_library_ex_w(
-            win_opt_ptr(wink_u16_slice_ptr(wide.view_of())),
+            win_opt_ptr(wink_u16_slice_ptr(wide)),
             0u64,
             WIN_LOAD_LIBRARY_SEARCH_SYSTEM32,
         )

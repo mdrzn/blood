@@ -835,3 +835,28 @@ test "rt_sync: park_point min_last_now prevents inner WaitBudget double-charge o
     assert tz1.last_now == 105_000_000
     assert tz_step1 == 5_000_000
 }
+
+test "rt_futex: Windows reserves a short final wait without overflowing the deadline" {
+    let tick = WIN_WAIT_TICK_NS
+    assert win_wait_slice_ns(0) == 0
+    assert win_wait_slice_ns(1) == 1
+    assert win_wait_slice_ns(2 * tick) == 2 * tick
+    for rem in [2 * tick + 1, 200_000_000u64, WIN_WAIT_MAX_NS, std.u64.MAX] {
+        let first = win_wait_slice_ns(rem)
+        assert rem - first == tick
+        assert win_wait_slice_ns(rem - first) == tick
+        assert native_wait_chunk_ns(2, first) <= WIN_WAIT_MAX_NS
+    }
+}
+
+test "rt_futex: a Windows period request has both entry points or falls back" {
+    if std.os.target_os() != 2u8 { return }
+    let (begin, end) = win_period_functions()
+    assert (begin == 0) == (end == 0)
+    if begin == 0 { return }
+    assert win_period_functions() == (begin, end)
+    let release = win_begin_wait_period()
+    win_end_wait_period(release)
+    assert release == 0 || release == end
+    win_end_wait_period(0)
+}

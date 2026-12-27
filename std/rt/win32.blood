@@ -377,3 +377,52 @@ pub fn std.rt.win_fls_discard_timer() {
         let _ = provide { WinKernelSys } { WinKernelSys.close_handle(cur) }
     }
 }
+
+@target(os: "windows")
+priv shareable extern service WinPeriodCall {
+    @indirect fn period(fp: u64, ms: u32) -> u32;
+}
+
+/// Keep the successful System32 load for the lifetime of the runtime, like the
+/// function pointers it owns. Neither reentrant nor competing waits block on
+/// initialization. They can still use the ordinary WaitOnAddress timeout.
+@overflow(trap)
+priv fn win_period_functions() -> (u64, u64) {
+    if std.os.target_os() != 2u8 { return (0, 0) }
+    let slot = root_at(ROOT_WIN_PERIOD_BEGIN)
+    let begin = std.rt.atomic_load_at<u64>(slot, .Acquire)
+    if begin > 1 {
+        return (begin, std.rt.atomic_load_at<u64>(root_at(ROOT_WIN_PERIOD_END), .Relaxed))
+    }
+    if begin == 1 { return (0, 0) }
+    let (_, won) = std.rt.atomic_cas_at<u64>(slot, 0, 1, .AcqRel, .Acquire)
+    if !won { return (0, 0) }
+    // This path is reachable from allocation-free waits, including during startup.
+    let dll: [u16; 10] = ['w', 'i', 'n', 'm', 'm', '.', 'd', 'l', 'l', 0]
+    let .Ok(module) = wink_load_system_dll_w(dll) else { return (0, 0) }
+    provide { WinKernelSys } {
+        let start = win_opt_ptr_raw(WinKernelSys.get_proc_address(module, "timeBeginPeriod"))
+        let stop = win_opt_ptr_raw(WinKernelSys.get_proc_address(module, "timeEndPeriod"))
+        if start <= 1 || stop == 0 {
+            let _ = WinKernelSys.free_library(module)
+            return (0, 0)
+        }
+        std.rt.atomic_store_at<u64>(root_at(ROOT_WIN_PERIOD_END), stop, .Relaxed)
+        std.rt.atomic_store_at<u64>(slot, start, .Release)
+        (start, stop)
+    }
+}
+
+/// Return the release function only for a successful 1 ms request.
+priv fn win_begin_wait_period() -> u64 {
+    if std.os.target_os() != 2u8 { return 0 }
+    let (begin, end) = win_period_functions()
+    if begin == 0 { return 0 }
+    let rc = provide { WinPeriodCall } { WinPeriodCall.period(begin, 1) }
+    if rc == 0 { end } else { 0 }
+}
+
+priv fn win_end_wait_period(end: u64) {
+    if std.os.target_os() != 2u8 || end == 0 { return }
+    provide { WinPeriodCall } { let _ = WinPeriodCall.period(end, 1) }
+}

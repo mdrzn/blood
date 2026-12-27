@@ -335,14 +335,18 @@ priv fn k2_exec_show_callers(
     let seen = Set.new<u64>()
     let targets: Vec<u64> = []
     let missing: Vec<str> = []
+    let refusals: Vec<ShowAmbiguity> = []
     let notes = ""
     for name in names {
         match k2_show_target(read, name, if one { fmt } else { .Tty }) {
             K2ShowTarget.Hit { idx } => if seen.insert(idx) { targets.push(idx) }
             K2ShowTarget.Miss { refusal } => {
-                if one { return refusal }
-                missing.push(name.clone())
-                notes.push(refusal.text)
+                if one { return refusal.rendered }
+                if fmt is .Json { k2_record_show_refusal(name, refusal, mut missing, mut refusals) }
+                else {
+                    missing.push(name.clone())
+                    notes.push(refusal.rendered.text)
+                }
             }
         }
     }
@@ -371,6 +375,7 @@ priv fn k2_exec_show_callers(
         }
     }
     if one { return render_callers(reports[0], fmt) }
+    if fmt is .Json { return render_callers_json_many(reports, missing, refusals) }
     render_callers_many(reports, missing, notes, fmt)
 }
 

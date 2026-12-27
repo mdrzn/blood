@@ -54,6 +54,7 @@ priv struct ShowMultiJson {
     count: u64
     items: Vec<ShowItemJson>
     @std.Json(omit_empty: true) missing: Vec<str> = []
+    @std.Json(omit_empty: true) priv refusals: Vec<ShowAmbiguity> = []
 }
 
 @derive(std.Json)

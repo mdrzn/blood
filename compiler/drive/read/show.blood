@@ -360,9 +360,35 @@ priv fn k2_show_miss(read: K2Read, name: str, near: Vec<str>, parents: Vec<str>,
     blood.diag.render_store_error(blood.diag.StoreError.NotFound { what: show_near_line(line, candidates) }, fmt)
 }
 
+/// A batch can retry a matching definition without parsing the human diagnostic.
+@derive(std.Json)
+priv struct ShowAmbiguity {
+    priv query: str
+    priv error: str
+    priv candidates: Vec<str>
+}
+
+priv struct K2ShowRefusal {
+    priv rendered: blood.diag.Rendered
+    priv ambiguity: Option<ShowAmbiguity> = .None
+}
+
+/// Keep the original operand even if only its service or trait parent was ambiguous.
+priv fn k2_show_private_refusal(raw_name: str, parent: str, move candidates: Vec<str>, fmt: blood.diag.RenderFormat) -> K2ShowRefusal {
+    let rendered = blood.diag.render_priv_ambiguous(parent, candidates, fmt)
+    K2ShowRefusal { rendered, ambiguity: .Some(ShowAmbiguity { query: raw_name.clone(), error: "ambiguous_priv", candidates }) }
+}
+
+priv fn k2_record_show_refusal(name: str, refusal: K2ShowRefusal, mut missing: Vec<str>, mut refusals: Vec<ShowAmbiguity>) {
+    match refusal.ambiguity {
+        .Some(item) => refusals.push(item.clone())
+        .None => missing.push(name.clone())
+    }
+}
+
 priv enum K2ShowDirect {
     Hit { idx: u64 }
-    Ambiguous { refusal: blood.diag.Rendered }
+    Ambiguous { refusal: K2ShowRefusal }
     Near { candidates: Vec<str> }
 }
 
@@ -371,19 +397,23 @@ priv enum K2ShowDirect {
 priv fn k2_show_direct(read: K2Read, query: str, raw_name: str, fmt: blood.diag.RenderFormat) -> K2ShowDirect {
     match k2_resolve_exact_or_priv(read, query) {
         .Found { idx } => return .Hit { idx }
-        .Ambiguous { candidates, .. } => return .Ambiguous { refusal: blood.diag.render_priv_ambiguous(raw_name, candidates, fmt) }
+        .Ambiguous { candidates, .. } => return .Ambiguous { refusal: k2_show_private_refusal(raw_name, raw_name, candidates, fmt) }
         .Missing => ()
     }
     match k2_show_pick(read, query) {
         .One { idx } => .Hit { idx }
-        .Many { candidates } => .Ambiguous { refusal: k2_show_miss(read, raw_name, candidates, [], fmt) }
+        .Many { candidates } => {
+            let rendered = k2_show_miss(read, raw_name, candidates, [], fmt)
+            let detail = ShowAmbiguity { query: raw_name.clone(), error: "ambiguous", candidates }
+            .Ambiguous { refusal: K2ShowRefusal { rendered, ambiguity: .Some(detail) } }
+        }
         .Near { candidates } => .Near { candidates }
     }
 }
 
 /// One `show` operand, resolved as every mode resolves it: exact, scoped, then public or private
 /// dotted tail. Complete verbatim resolution precedes normalized raw-identifier fallback.
-priv enum K2ShowTarget { Hit { idx: u64 }, Miss { refusal: blood.diag.Rendered } }
+priv enum K2ShowTarget { Hit { idx: u64 }, Miss { refusal: K2ShowRefusal } }
 
 priv fn k2_show_target(read: K2Read, name: str, fmt: blood.diag.RenderFormat) -> K2ShowTarget {
     let near = match k2_show_direct(read, name, name, fmt) {
@@ -396,10 +426,10 @@ priv fn k2_show_target(read: K2Read, name: str, fmt: blood.diag.RenderFormat) ->
         match k2_show_direct(read, lookup, name, fmt) {
             .Hit { idx } => return .Hit { idx }
             .Ambiguous { refusal } => return .Miss { refusal }
-            .Near { candidates } => return .Miss { refusal: k2_show_miss(read, name, if near.len() > 0 { near } else { candidates }, [], fmt) }
+            .Near { candidates } => return .Miss { refusal: K2ShowRefusal { rendered: k2_show_miss(read, name, if near.len() > 0 { near } else { candidates }, [], fmt) } }
         }
     }
-    .Miss { refusal: k2_show_miss(read, name, near, [], fmt) }
+    .Miss { refusal: K2ShowRefusal { rendered: k2_show_miss(read, name, near, [], fmt) } }
 }
 
 /// Split `name` into `(parent, op_name)` at its last dot when the tail names an operation
@@ -433,13 +463,13 @@ priv enum K2ShowHit { Def { idx: u64 }, Op { parent_idx: u64, op_name: str } }
 
 priv enum K2ShowResolved {
     Hit(K2ShowHit)
-    Miss { refusal: blood.diag.Rendered }
+    Miss { refusal: K2ShowRefusal }
     Fault { error: blood.diag.Rendered }
 }
 
 priv enum K2ShowAttempt {
     Hit(K2ShowHit)
-    Ambiguous { refusal: blood.diag.Rendered }
+    Ambiguous { refusal: K2ShowRefusal }
     Fault { error: blood.diag.Rendered }
     Missed { near: Vec<str>, parents: Vec<str> }
 }
@@ -486,7 +516,7 @@ priv fn k2_show_resolve_one(mut read: K2Read, query: str, raw_name: str, fmt: bl
                         if op_rows.len() == 1u64 {
                             resolved = .Some(op_rows[0])
                         } else if op_rows.len() > 1u64 {
-                            return .Ambiguous { refusal: blood.diag.render_priv_ambiguous(parent, k2_candidates(read, op_rows), fmt) }
+                            return .Ambiguous { refusal: k2_show_private_refusal(raw_name, parent, k2_candidates(read, op_rows), fmt) }
                         }
                     }
                     resolved
@@ -532,11 +562,11 @@ priv fn k2_show_resolve(mut read: K2Read, name: str, fmt: blood.diag.RenderForma
             .Missed { near: norm_near, parents: norm_parents } => {
                 let pick_near = if near.len() > 0 { near } else { norm_near }
                 let pick_parents = if parents.len() > 0 { parents } else { norm_parents }
-                return .Miss { refusal: k2_show_miss(read, name, pick_near, pick_parents, fmt) }
+                return .Miss { refusal: K2ShowRefusal { rendered: k2_show_miss(read, name, pick_near, pick_parents, fmt) } }
             }
         }
     }
-    .Miss { refusal: k2_show_miss(read, name, near, parents, fmt) }
+    .Miss { refusal: K2ShowRefusal { rendered: k2_show_miss(read, name, near, parents, fmt) } }
 }
 
 @derive(std.Json)
@@ -575,6 +605,7 @@ priv struct ShowDocMultiJson {
     priv count: u64
     priv items: Vec<ShowDocItemJson>
     @std.Json(omit_empty: true) priv missing: Vec<str> = []
+    @std.Json(omit_empty: true) priv refusals: Vec<ShowAmbiguity> = []
 }
 
 @derive(std.Json)
@@ -583,6 +614,7 @@ priv struct ShowExpandedMultiJson {
     priv count: u64
     priv items: Vec<ExpandedDefJson>
     @std.Json(omit_empty: true) priv missing: Vec<str> = []
+    @std.Json(omit_empty: true) priv refusals: Vec<ShowAmbiguity> = []
 }
 
 priv fn k2_sorted_member_docs(members: Map<str, str>) -> Vec<ShowDocMemberJson> {
@@ -1188,7 +1220,7 @@ priv fn k2_exec_show_one_raw(mut read: K2Read, name: str, mode: ShowMode, fmt: b
     if mode is ShowMode.Expanded { return k2_show_expanded(mut read, name, fmt) }
     let hit = match k2_show_resolve(mut read, name, fmt) {
         K2ShowResolved.Hit(value) => value
-        K2ShowResolved.Miss { refusal } => return refusal
+        K2ShowResolved.Miss { refusal } => return refusal.rendered
         K2ShowResolved.Fault { error } => return error
     }
     match hit {
@@ -1283,7 +1315,7 @@ priv fn k2_show_expanded_def(mut read: K2Read, idx: u64, fault_fmt: blood.diag.R
 priv fn k2_show_expanded(mut read: K2Read, name: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.sys.Fs, std.sys.Process } {
     let hit = match k2_show_resolve(mut read, name, fmt) {
         K2ShowResolved.Hit(value) => value
-        K2ShowResolved.Miss { refusal } => return refusal
+        K2ShowResolved.Miss { refusal } => return refusal.rendered
         K2ShowResolved.Fault { error } => return error
     }
     let idx: u64 = match hit {
@@ -1306,6 +1338,7 @@ priv fn k2_exec_show_many_raw(mut read: K2Read, names: Vec<str>, mode: ShowMode,
     let seen_ops = Set.new<str>()
     let matched: Vec<(str, K2ShowHit)> = []
     let missing: Vec<str> = []
+    let refusals: Vec<ShowAmbiguity> = []
     let miss_notes: Vec<str> = []
     let touched_set = Set.new<u64>()
     let touched: Vec<u64> = []
@@ -1350,8 +1383,8 @@ priv fn k2_exec_show_many_raw(mut read: K2Read, names: Vec<str>, mode: ShowMode,
                     }
                 }
                 K2ShowResolved.Miss { refusal } => {
-                    missing.push(query.clone())
-                    miss_notes.push(refusal.text.clone())
+                    k2_record_show_refusal(query, refusal, mut missing, mut refusals)
+                    miss_notes.push(refusal.rendered.text.clone())
                 }
                 K2ShowResolved.Fault { error } => return error
             }
@@ -1425,7 +1458,7 @@ priv fn k2_exec_show_many_raw(mut read: K2Read, names: Vec<str>, mode: ShowMode,
                             let d = read.defs[idx]
                             if !(fmt is blood.diag.RenderFormat.Json) {
                                 if mode is ShowMode.Sig { human.push("$text\n"); printed_any = true }
-                                else if matched_len == 1 && missing.len() == 0 {
+                                else if matched_len == 1 && miss_notes.len() == 0 {
                                     human.push(blood.diag.render_show(raw, h, text, .Tty).text)
                                     printed_any = true
                                 }
@@ -1491,7 +1524,7 @@ priv fn k2_exec_show_many_raw(mut read: K2Read, names: Vec<str>, mode: ShowMode,
                             let text = if mode is ShowMode.Sig { sig } else { op_text }
                             if !(fmt is blood.diag.RenderFormat.Json) {
                                 if mode is ShowMode.Sig { human.push("$text\n"); printed_any = true }
-                                else if matched_len == 1 && missing.len() == 0 {
+                                else if matched_len == 1 && miss_notes.len() == 0 {
                                     human.push(blood.diag.render_show(raw, stem, text, .Tty).text)
                                     printed_any = true
                                 }
@@ -1512,19 +1545,19 @@ priv fn k2_exec_show_many_raw(mut read: K2Read, names: Vec<str>, mode: ShowMode,
     }
     for item in mut items { item.file = read_display_path(read.package_cache, item.file, mut path_memo) }
     for item in mut doc_items { item.file = read_display_path(read.package_cache, item.file, mut path_memo) }
-    let out_code: u8 = if missing.len() > 0 { 2u8 } else if any_err { 1u8 } else { 0u8 }
+    let out_code: u8 = if miss_notes.len() > 0 { 2u8 } else if any_err { 1u8 } else { 0u8 }
     if fmt is blood.diag.RenderFormat.Json {
         if mode is .Expanded {
-            return blood.diag.Rendered.json(ShowExpandedMultiJson { ok: out_code == 0, count: expanded_json.len(), items: expanded_json, missing }, out_code)
+            return blood.diag.Rendered.json(ShowExpandedMultiJson { ok: out_code == 0, count: expanded_json.len(), items: expanded_json, missing, refusals }, out_code)
         }
         if mode is ShowMode.Docs {
-            return blood.diag.Rendered.json(ShowDocMultiJson { ok: out_code == 0u8, count: doc_items.len(), items: doc_items, missing }, out_code)
+            return blood.diag.Rendered.json(ShowDocMultiJson { ok: out_code == 0u8, count: doc_items.len(), items: doc_items, missing, refusals }, out_code)
         }
-        return blood.diag.Rendered.json(ShowMultiJson { ok: out_code == 0u8, count: items.len(), items, missing }, out_code)
+        return blood.diag.Rendered.json(ShowMultiJson { ok: out_code == 0u8, count: items.len(), items, missing, refusals }, out_code)
     }
     for n in miss_notes { human.push(n) }
     let doc: Option<blood.diag.HumanDoc> = if fmt is .Tty || out_code != 0 {
-        .Some(build_show_many_doc(mode, items, doc_items, expanded_items, show_notes, miss_notes, matched_len, missing.len()))
+        .Some(build_show_many_doc(mode, items, doc_items, expanded_items, show_notes, miss_notes, matched_len, miss_notes.len()))
     } else { .None }
     blood.diag.Rendered { text: human, code: out_code, doc }
 }

@@ -103,6 +103,7 @@ priv struct CallersManyJson {
     priv count: u64
     priv items: Vec<CallersJson>
     @std.Json(omit_empty: true) priv missing: Vec<str> = []
+    @std.Json(omit_empty: true) priv refusals: Vec<ShowAmbiguity> = []
 }
 @derive(std.Json)
 priv struct DeadJson { priv paths: Vec<str>, priv dead_count: u64, priv dead_lines: u64, priv test_only_count: u64, priv test_only_lines: u64, priv excluded: Vec<str>, priv dead: Vec<DeadItem>, priv test_only: Vec<DeadItem> }
@@ -299,15 +300,20 @@ priv fn callers_json(rep: CallersReport) -> CallersJson {
     CallersJson { target: rep.target.clone(), binding: rep.binding.clone(), mode, edges: callers_kind_word(rep.kind), count: rep.callers.len(), callers: rep.callers.clone() }
 }
 
+priv fn render_callers_json_many(reps: Vec<CallersReport>, missing: Vec<str>, refusals: Vec<ShowAmbiguity>) -> blood.diag.Rendered {
+    let ok = missing.len() == 0 && refusals.len() == 0
+    return blood.diag.Rendered.json(CallersManyJson {
+        ok, count: reps.len(), items: [callers_json(r) for r in reps],
+        missing: missing.clone(), refusals: refusals.clone()
+    }, if ok { 0u8 } else { 2u8 })
+}
+
 /// Several `show --callers` targets answered from one use graph: each report in the order asked,
 /// a blank line apart, then each miss's own line. Any miss exits 2 while the found reports still
-/// print, as multi-target `show` does; JSON lists the reports under `items` and the misses under
-/// `missing`.
+/// print, as multi-target `show` does.
 pub fn render_callers_many(reps: Vec<CallersReport>, missing: Vec<str>, notes: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    if fmt is blood.diag.RenderFormat.Json { return render_callers_json_many(reps, missing, []) }
     let code: u8 = if missing.len() == 0 { 0u8 } else { 2u8 }
-    if fmt is blood.diag.RenderFormat.Json {
-        return blood.diag.Rendered.json(CallersManyJson { ok: code == 0u8, count: reps.len(), items: [callers_json(r) for r in reps], missing: missing.clone() }, code)
-    }
     let text = ""
     for i in 0..reps.len() {
         if i > 0 { text.push("\n") }

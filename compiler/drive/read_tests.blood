@@ -116,6 +116,34 @@ test "k2 show resolves exact, suffix and private names, and prints signatures, c
     }
 }
 
+test "k2 show batch JSON separates ambiguous names from missing definitions" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let dir = std.os.temp_dir(sse_tmp(), "b2-read-show-ambiguous")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        k2r_project(root)?
+        k2r_put("$root/pkg/a/more.blood", "namespace app.a;\npub fn quote() -> u64 { 1 }\n")?
+        k2r_put("$root/pkg/b/more.blood", "namespace app.b;\npub fn quote() -> u64 { 2 }\n")?
+        let id = k2r_identity()?
+        let prof = blood.drive_core.RunProfile.off()
+        for mode in [ShowMode.Full, ShowMode.Sig, ShowMode.Docs, ShowMode.Expanded, ShowMode.Callers] {
+            let cmd = Command.Show { names: ["app.a.leaf", "hidden", "app.a.leaff", "quote"], mode }
+            let out = qv2_run(CliInvocation { format: .Json, ..k2r_inv("$dir/db", cmd) }, root, mut QueryStd {}, id, mut prof)?
+            assert out.code == 2u8 && out.text.contains("\"count\":1") && out.text.contains("app.a.leaf")
+            assert out.text.contains("\"missing\":[\"app.a.leaff\"]")
+            assert out.text.contains("\"refusals\":[") && out.text.contains("\"error\":\"ambiguous_priv\"")
+            assert out.text.contains("\"query\":\"hidden\"") && out.text.contains("\"candidates\":[\"pkg/one/one.blood:app.one.hidden\",\"pkg/two/two.blood:app.two.hidden\"]")
+            assert out.text.contains("\"error\":\"ambiguous\"") && out.text.contains("\"query\":\"quote\"")
+            assert out.text.contains("\"candidates\":[\"app.a.quote\",\"app.b.quote\"]")
+        }
+        let only = qv2_run(CliInvocation { format: .Json, ..k2r_inv("$dir/db", .Show { names: ["hidden", "quote"] }) }, root, mut QueryStd {}, id, mut prof)?
+        assert only.code == 2u8 && only.text.contains("\"ok\":false") && !only.text.contains("\"missing\"")
+        let tty = qv2_run(k2r_inv("$dir/db", .Show { names: ["app.a.leaf", "hidden"] }), root, mut QueryStd {}, id, mut prof)?
+        assert tty.code == 2u8 && tty.text.contains("ambiguous private definition") && tty.text.contains("pkg/one/one.blood:app.one.hidden")
+    }
+}
+
 /// Hard-20 eval (2026-12-16): agents chained `blood show a; blood show b; ...`, paying startup and
 /// the store open per name. One call answers every target, in order, and a miss exits 2 after the
 /// found ones print, in every mode.

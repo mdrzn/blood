@@ -9,6 +9,56 @@ priv enum LpCandidateRead {
     Uncertain
 }
 
+/// Only accept literal absolute member names. In particular there is no library search,
+/// quoting, sysroot substitution or nested script evaluation in this proof.
+priv fn lp_glibc_member(path: str, suffix: str) -> bool {
+    if !path.starts_with("/") || !path.ends_with(suffix) { return false }
+    if path.contains("//") || path.contains("/../") || path.contains("/./") { return false }
+    let bytes: [u8] = path
+    for b in bytes {
+        if !std.text.is_ascii_alnum(b) && b != '/' && b != '-' && b != '_' && b != '.' && b != '+' {
+            return false
+        }
+    }
+    true
+}
+
+/// glibc's libm.so can be a two-DSO GROUP. Recognize the complete form, and include
+/// both shared objects even if AS_NEEDED lets the linker drop libmvec in this build.
+priv fn lp_glibc_libm_digest(
+    mut disk: blood.drive_core.Disk, script: Vec<u8>, machine: u16, max_bytes: u64,
+) -> Option<blood.Hash> needs { std.os.Libc } {
+    if script.len() > 4096 { return .None }
+    for b in script {
+        if (b < 32 && b != '\n' && b != '\r' && b != '\t') || b > 126 { return .None }
+    }
+    let text = std.text.trim((try std.text.from_utf8(script)).ok() ?? return .None)
+    let start = if text.starts_with("/*") {
+        let end = (try std.text.find(text, "*/")).ok() ?? return .None
+        if end < 2 { return .None }
+        end + 2
+    } else { 0 }
+    let tokens = std.text.split_whitespace(text[start..text.len()])
+    let fmt = if machine == binfmt.EM_X86_64 { "OUTPUT_FORMAT(elf64-x86-64)" } else { "OUTPUT_FORMAT(elf64-littleaarch64)" }
+    let i: u64 = if tokens.len() > 0 && tokens[0] == fmt { 1 } else { 0 }
+    if tokens.len() != i + 8 || tokens[i] != "GROUP" || tokens[i + 1] != "(" ||
+        tokens[i + 3] != "AS_NEEDED" || tokens[i + 4] != "(" || tokens[i + 6] != ")" || tokens[i + 7] != ")" {
+        return .None
+    }
+    if !lp_glibc_member(tokens[i + 2], "/libm.so.6") || !lp_glibc_member(tokens[i + 5], "/libmvec.so.1") {
+        return .None
+    }
+    let material = std.bytes.Bytes.new()
+    native_field(mut material, lp_file_digest_vec(script).hex())
+    for k in [i + 2, i + 5] {
+        let bytes = (try np_disk_read_regular_bounded(mut disk, tokens[k], max_bytes)).ok() ?? return .None
+        let file = binfmt.parse_elf64(bytes.view_of()) ?? return .None
+        if file.ehdr.e_type != binfmt.ET_DYN || file.ehdr.e_machine != machine { return .None }
+        native_field(mut material, lp_file_digest_vec(bytes).hex())
+    }
+    .Some(blood.digest(blood.GLIBC_LIBM_DOMAIN, material.view_of()))
+}
+
 priv fn lp_probe_lib_file_inspect_uncached(
     mut disk: blood.drive_core.Disk,
     path: str,
@@ -18,6 +68,7 @@ priv fn lp_probe_lib_file_inspect_uncached(
     mut win_crt_libs: Vec<str>,
     mut win_crt_seen: Set<str>,
     max_bytes: u64,
+    libm_machine: u16,
 ) -> LpCandidateRead needs { std.os.Libc } {
     if disk.is_system() {
         let raw = std.bytes.of_str(path)
@@ -35,13 +86,15 @@ priv fn lp_probe_lib_file_inspect_uncached(
         path, bytes.view_of(), fmt, false,
         mut deplibs, mut dep_seen, mut win_crt_libs, mut win_crt_seen,
     ) {
-        return .Uncertain
+        if libm_machine == 0 { return .Uncertain }
+        let digest = lp_glibc_libm_digest(mut disk, bytes, libm_machine, max_bytes) ?? return .Uncertain
+        return .Hit { digest }
     }
-    .Hit { digest: blood.digest("b2.native.file.v1", bytes.view_of()) }
+    .Hit { digest: lp_file_digest_vec(bytes) }
 }
 
 /// Inspect a candidate library/archive/framework/object path on `disk`, failing closed on
-/// directories, permission/I/O errors, files over `max_bytes`, thin archives, ASCII GNU ld scripts,
+/// directories, permission/I/O errors, files over `max_bytes`, thin archives, unproved linker scripts,
 /// Mach-O `LC_LINKER_OPTION`, malformed ELF `.deplibs`, or non-CRT Windows COFF `.drectve`, while
 /// extracting recursive ELF `.deplibs` and Windows `.drectve` CRT dependencies. `lib_cache` stores
 /// only default-cap (`STD_ARCHIVE_FILE_MAX_BYTES`) results; non-default caps bypass lookup and store.
@@ -55,11 +108,13 @@ priv fn lp_probe_lib_file_inspect(
     mut win_crt_seen: Set<str>,
     mut lib_cache: Map<str, LpCandidateRead>,
     max_bytes: u64 = STD_ARCHIVE_FILE_MAX_BYTES,
+    libm_machine: u16 = 0,
 ) -> LpCandidateRead needs { std.os.Libc } {
-    let use_cache = max_bytes == STD_ARCHIVE_FILE_MAX_BYTES
+    // A group proof cannot authorize the same file in a different link context.
+    let use_cache = max_bytes == STD_ARCHIVE_FILE_MAX_BYTES && libm_machine == 0
     if use_cache && lib_cache.get_cloned(path) is .Some(cached) { return cached }
     let res = lp_probe_lib_file_inspect_uncached(
-        mut disk, path, fmt, mut deplibs, mut dep_seen, mut win_crt_libs, mut win_crt_seen, max_bytes,
+        mut disk, path, fmt, mut deplibs, mut dep_seen, mut win_crt_libs, mut win_crt_seen, max_bytes, libm_machine,
     )
     if use_cache { lib_cache.insert(path.clone(), res) }
     res
@@ -84,6 +139,7 @@ priv struct LpSearchChainCtx {
     priv cands: view Vec<str>
     priv allow_unresolved: bool
     priv fmt: compiler.ObjFormat
+    priv libm_machine: u16 = 0
 }
 
 /// Resolve the first matching library/framework candidate across `ctx.dirs` while hashing every
@@ -108,6 +164,7 @@ priv fn lp_hash_search_chain_inspect(
             match lp_probe_lib_file_inspect(
                 mut disk, cand, ctx.fmt,
                 mut ist.deplibs, mut ist.dep_seen, mut ist.win_crt_libs, mut ist.win_crt_seen, mut ist.lib_cache,
+                STD_ARCHIVE_FILE_MAX_BYTES, if rel == "libm.so" { ctx.libm_machine } else { 0 },
             ) {
                 .Hit { digest } => {
                     native_field(mut m, "hit:$tag:$name:$cand:${digest.hex()}")

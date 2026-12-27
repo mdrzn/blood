@@ -182,6 +182,9 @@ pub fn Hash.def(h: Hash) -> compiler.DefHash {
     compiler.DefHash { a: h.a, b: h.b, c: h.c, d: h.d }
 }
 
+/// Native link proof for a glibc libm group, in script, libm and libmvec digest order.
+pub const GLIBC_LIBM_DOMAIN: str = "blood.native.glibc-libm.v1"
+
 /// Domain tag authenticating individual 8 KiB chunks of `std.proof` hint slabs and `std.front`.
 pub const STD_PROOF_CHUNK_DOMAIN: str = "blood.query.std-proof-chunk.v1"
 

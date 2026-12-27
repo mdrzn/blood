@@ -86,9 +86,18 @@ priv fn lp_search_chain(
     pf: LpPreflight, tag: str, name: str, dirs: Vec<str>, cands: Vec<str>, allow_missing: bool,
     mut disk: blood.drive_core.Disk, mut ist: LpInspectState, mut m: std.bytes.Bytes,
 ) -> bool needs { std.os.Libc } {
+    let target = pf.parsed_target
+    let libm_machine: u16 = if name == "m" && tag == "l" && target.is_linux() && target.env() is .Gnu &&
+        !cc_flags_have_sysroot(pf.tcc.flags) {
+        match target.arch() {
+            .X86_64 => binfmt.EM_X86_64
+            .Aarch64 => binfmt.EM_AARCH64
+            _ => 0
+        }
+    } else { 0 }
     let ctx = LpSearchChainCtx {
         tag, name, dirs, cands, allow_unresolved: allow_missing,
-        fmt: pf.parsed_target.obj_format(),
+        fmt: target.obj_format(), libm_machine,
     }
     lp_hash_search_chain_inspect(mut disk, ctx, mut ist, mut m)
 }
@@ -979,7 +988,7 @@ priv fn lp_assemble_proof(
 
 /// Prove all native C/Objective-C compilation and link-time inputs for `spec` in one pass.
 /// Any missing/malformed/unreceipted `.o`, failed or forced header probe, unresolved required
-/// library, GNU ld linker script, thin archive, `-static`/`-Bstatic`/`-fuse-ld=*`, uninspected
+/// library, unrecognized linker script, thin archive, `-static`/`-Bstatic`/`-fuse-ld=*`, uninspected
 /// `-Wl,`/`-Xlinker`/`-T`/`@rsp` flag, native Linux Clang PGO-generate/sanitizer image link, or
 /// missing tool binary digest fails closed (`.None`).
 ///

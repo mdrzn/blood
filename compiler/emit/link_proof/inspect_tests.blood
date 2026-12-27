@@ -426,3 +426,42 @@ test "ELF link-proof inspection rejects non-ELF archive members, bitcode, and co
         }
     }
 }
+
+test "glibc libm group proof covers the script and both named DSOs and declines other scripts" {
+    provide { std.os.Libc } {
+        let disk = blood.drive_core.mem_files()
+        let target = "x86_64-unknown-linux-gnu"
+        let cc = CcIdentity { version: "clang-21", target: target.clone(), flags: [] }
+        let spec = NativeLinkSpec { inputs: blood.drive_core.LinkInputs { lib_dirs: ["/early", "/lib"], libs: ["m"] } }
+        let group = "GROUP ( /lib/libm.so.6 AS_NEEDED ( /lib/libmvec.so.1 ) )"
+        let script = "/* GNU ld script\n*/\nOUTPUT_FORMAT(elf64-x86-64)\n$group\n"
+        let dso = make_elf64(binfmt.ET_DYN, ".text", 1, 0, 2)
+        let changed = make_elf64(binfmt.ET_DYN, ".data", 1, 0, 2)
+        blood.drive_core.disk_replace(mut disk, "/lib/libm.so", std.bytes.of_str(script))?
+        blood.drive_core.disk_replace(mut disk, "/lib/libm.so.6", dso)?
+        assert prove_native_inputs(spec, .Test, .Executable, target, "/objs", "clang", cc, mut disk) is .None
+        blood.drive_core.disk_replace(mut disk, "/lib/libmvec.so.1", dso)?
+        let .Some(first) = prove_native_inputs(spec, .Test, .Executable, target, "/objs", "clang", cc, mut disk) else { assert false; return }
+        let .Some(again) = prove_native_inputs(spec, .Test, .Executable, target, "/objs", "clang", cc, mut disk) else { assert false; return }
+        assert first.input_digest.eq(again.input_digest)
+        for path in ["/lib/libmvec.so.1", "/lib/libm.so.6"] {
+            blood.drive_core.disk_replace(mut disk, path, changed)?
+            let .Some(next) = prove_native_inputs(spec, .Test, .Executable, target, "/objs", "clang", cc, mut disk) else { assert false; return }
+            assert !first.input_digest.eq(next.input_digest)
+            blood.drive_core.disk_replace(mut disk, path, std.bytes.of_str(group))?
+            assert prove_native_inputs(spec, .Test, .Executable, target, "/objs", "clang", cc, mut disk) is .None
+            blood.drive_core.disk_replace(mut disk, path, dso)?
+        }
+        blood.drive_core.disk_replace(mut disk, "/lib/libm.so", std.bytes.of_str(group))?
+        let .Some(bare) = prove_native_inputs(spec, .Test, .Executable, target, "/objs", "clang", cc, mut disk) else { assert false; return }
+        assert !first.input_digest.eq(bare.input_digest)
+        for unsupported in [
+            "$group INPUT ( -lc )", "SEARCH_DIR(/other) $group", "/*/ $group", "OUTPUT_FORMAT(elf32-i386) $group",
+            "GROUP ( libm.so.6 AS_NEEDED ( /lib/libmvec.so.1 ) )",
+            "GROUP ( /lib/libm.so.6 AS_NEEDED ( -lmvec ) )", "GROUP ( /lib/libm.so.6 )",
+        ] {
+            blood.drive_core.disk_replace(mut disk, "/early/libm.so", std.bytes.of_str(unsupported))?
+            assert prove_native_inputs(spec, .Test, .Executable, target, "/objs", "clang", cc, mut disk) is .None
+        }
+    }
+}

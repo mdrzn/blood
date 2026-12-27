@@ -47,6 +47,33 @@ test "toolchain cache path helpers keep a trailing POSIX backslash inside the ca
     }
 }
 
+test "Windows wasm-ld prefers the BLOOD_CC sibling over PATH unless BLOOD_WASM_LD is set" {
+    if !std.os.windows() { return }
+    provide { std.os.Libc } {
+        let dir = scratch_work_dir("wasm-ld-sibling")?
+        defer { std.os.remove_all(dir) ?? () }
+        let bin = path_join_sep(dir, "custom LLVM")
+        std.os.mkdir_all(bin)?
+        let cc = path_join_sep(bin, "clang.exe")
+        let sibling = path_join_sep(bin, "wasm-ld.exe")
+        let other = path_join_sep(dir, "wasm-ld.exe")
+        ht_write_exec(cc, true)?
+        ht_write_exec(other, true)?
+
+        let names: Vec<str> = ["BLOOD_CC", "BLOOD_WASM_LD", "PATH"]
+        let saved = letest_save_env(names)
+        defer { letest_restore_env(names, saved) }
+        host_setenv("PATH", dir)
+        host_unsetenv("BLOOD_WASM_LD")
+        host_setenv("BLOOD_CC", cc)
+        assert link_wasm_ld_program() == other
+        ht_write_exec(sibling, true)?
+        assert link_wasm_ld_program() == sibling
+        host_setenv("BLOOD_WASM_LD", other)
+        assert link_wasm_ld_program() == other
+    }
+}
+
 test "resolve_wasm_ld_for prefers PATH before keg-only fallbacks and honors its override" {
     provide { std.os.Libc } {
         let dir = scratch_work_dir("wasm-ld-resolve")?

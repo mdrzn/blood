@@ -1161,3 +1161,34 @@ test "rewrite migrations lookup checks POSIX owner and mode on executable-relati
         assert open_migrations_error(.Some(ov_link), .None) is .Some((k, msg)) && k == "read_failed" && msg.contains("symbolic links")
     }
 }
+
+test "rewrite --to previews source and pin changes without writing on Windows" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-rewrite-preview")?
+        defer { let _ = try tmp.close() }
+        let ws = "${tmp.path}/ws"
+        let migs = "${tmp.path}/migs"
+        // Windows only accepts a pin to the current or an installed toolchain.
+        let target = blood.BLOOD_VERSION
+        let manifest = "Workspace { toolchain: \"0.0.23\", members: [\"app\"] }\n"
+        let src = "namespace app;\npub fn f() {}\n"
+        b2b_put(ws, "workspace.blood", manifest)
+        b2b_put(ws, "app/package.blood", "Package { name: \"app\" }\n")
+        b2b_put(ws, "app/main.blood", src)
+        b2b_put(migs, "to-${target}.blood", "Migration { to: \"$target\", rules: [.Pass { name: \"namespace-semicolon\" }] }\n")
+        let disk = blood.drive_core.system_disk()
+        let preview = run_to(mut disk, ws, migs, target, .None, .DryRun, .Compact, target)
+        assert preview.code == 0 && preview.text.contains("+namespace app")
+        assert preview.text.contains("--- workspace.blood") && preview.text.contains(target)
+        let scoped = run_to(mut disk, ws, migs, target, .None, .DryRun, .Compact, target, ["app"])
+        assert scoped.code == 0 && scoped.text.contains("+namespace app")
+        assert !scoped.text.contains("--- workspace.blood")
+        if std.os.target() is .Windows {
+            let commit = run_to(mut disk, ws, migs, target, .None, .Commit)
+            assert commit.code == 2 && commit.text.contains("--apply")
+        }
+        assert b2b_read(ws, "app/main.blood") == src
+        assert b2b_read(ws, "workspace.blood") == manifest
+    }
+}

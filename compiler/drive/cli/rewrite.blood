@@ -931,10 +931,16 @@ priv fn run_rewrite_with(
     opts: RewriteOptions,
 ) -> blood.diag.Rendered needs { std.os.Libc } {
     if opts.target is .List { return render_rewrite_list(fmt) }
-    if !(edit_io_mode(disk) is .DirFd) {
-        return rewrite_error(
-            "usage", "`blood rewrite` requires Linux or macOS on a live filesystem", fmt, 2,
-        )
+    if std.os.target() is .Windows && disk.is_system() {
+        // Preview reads bounded snapshots through the filesystem fallback. Keep writes gated
+        // until Windows supports the checked, descriptor-relative replacement path.
+        if opts.apply is .Commit {
+            return rewrite_error(
+                "usage", "Windows supports preview only. Omit `--apply` or run the migration on Linux, WSL or macOS.", fmt, 2,
+            )
+        }
+    } else if !(edit_io_mode(disk) is .DirFd) {
+        return rewrite_error("usage", "`blood rewrite` requires a live filesystem on a supported host", fmt, 2)
     }
     let pass_label: Option<str> = .None
     let migration_label: Option<str> = .None

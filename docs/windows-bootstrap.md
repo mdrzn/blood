@@ -84,10 +84,12 @@ pwsh -File tools/install/install.ps1 -ArchivePath "dist\blood-$version-windows-x
     -ChecksumsPath dist\SHA256SUMS.txt
 ```
 
-The installer checks the archive's SHA-256 first, needs no administrator rights, installs into
-`%LOCALAPPDATA%\Programs\Blood`, and adds its `bin` to your user `PATH`. Open a new window to use it.
-`-InstallRoot <dir>` picks another directory and `-NoPathUpdate` leaves `PATH` alone. Unset
-`BLOOD_STD_STORE` if you set it above, so `blood` uses the library it was installed with.
+The installer checks SHA-256, installs under `%LOCALAPPDATA%\Programs\Blood` without admin
+rights and adds `bin` to your user `PATH`. Use `-InstallRoot <dir>` to relocate it or
+`-NoPathUpdate` to keep `PATH`. Open a new terminal and unset `BLOOD_STD_STORE` to use the
+installed library.
+
+`blood rewrite --to X.Y.Z` previews changes. Use `--apply` on Linux, WSL or macOS.
 
 ## Write a program
 

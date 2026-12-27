@@ -318,7 +318,7 @@ priv fn checkout_open_dir(
     parts: [str],
     invalid_msg: str = "invalid path segment",
 ) -> Result<std.os.DirFd, CheckoutOpenError> needs { std.os.Libc } {
-    if std.os.target() is .Windows | .Wasm { return .Err(.Io { why: CHECKOUT_UNSUPPORTED_MSG }) }
+    if std.os.target() is .Wasm { return .Err(.Io { why: CHECKOUT_UNSUPPORTED_MSG }) }
     for seg in parts {
         if !checkout_leaf_valid(seg) {
             return .Err(.Invalid { why: invalid_msg.clone() })
@@ -354,6 +354,7 @@ priv fn checkout_open_parent(
     if !checkout_leaf_valid(parts[last]) {
         return .Err(.Invalid { why: bad })
     }
+    if std.os.target() is .Windows { return .Err(.Io { why: CHECKOUT_UNSUPPORTED_MSG }) }
     checkout_open_dir(root, parts[0..last], bad)
 }
 

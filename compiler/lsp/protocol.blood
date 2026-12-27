@@ -1,9 +1,8 @@
 /// JSON-RPC 2.0 envelopes and the LSP 3.17 subset for M1 `blood lsp`.
 ///
 /// Covers lifecycle (`initialize`, `initialized`, `shutdown`, `exit`), cancellation
-/// (`$/cancelRequest`), full-document sync (`didOpen`, `didChange`, `didSave`, `didClose`), and
-/// the four alpha intelligence features (`publishDiagnostics`, `hover`, `definition`,
-/// `documentSymbol`).
+/// (`$/cancelRequest`), full-document sync (`didOpen`, `didChange`, `didSave`, `didClose`),
+/// watched-file notifications, diagnostics, hover, definitions, and document and workspace symbols.
 namespace blood.lsp;
 
 /// JSON-RPC protocol version string required on every message.
@@ -296,6 +295,18 @@ pub struct DidCloseTextDocumentParams {
 pub struct DidSaveTextDocumentParams {
     @std.Json(rename: "textDocument") text_document: TextDocumentIdentifier,
     @std.Json(omit_empty: true) text: Option<str> = .None,
+}
+
+/// One change reported by a workspace file watcher (create, change or delete).
+@derive(std.Json)
+priv struct FileEvent {
+    priv uri: str,
+    @std.Json(rename: "type") priv change_type: u32,
+}
+
+@derive(std.Json)
+priv struct DidChangeWatchedFilesParams {
+    priv changes: Vec<FileEvent>,
 }
 
 /// Parameters shared by `textDocument/hover` and `textDocument/definition`.

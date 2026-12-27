@@ -831,6 +831,7 @@ priv fn lsp_index_from_read(
         let has_span = false
         let item_span = blood.lsp.ByteSpan.new(0u64, 0u64)
         let sel_span = item_span
+        let selection_is_name = false
         let item_file_lo: u64 = 0u64
         if !is_up && !lsp_is_derive_stub(d) && d.anchor is .Some(a) {
             has_span = true
@@ -843,6 +844,13 @@ priv fn lsp_index_from_read(
             item_span = blood.lsp.ByteSpan.new(item_file_lo, span_hi)
             let label_kind = if d.tag == "test" { LspLabelKind.Literal } else { LspLabelKind.Ident }
             sel_span = lsp_find_selection_span(stripped, item_file_lo, d.name.label, label_kind, item_span)
+            // Some selections include quotes, raw identifiers or a fallback header.
+            // Only compare against the label on disk when it matched at index time.
+            if sel_span.len() == d.name.label.len() && stripped.len() > 0 {
+                let lo = sel_span.lo - item_file_lo
+                let hi = sel_span.hi - item_file_lo
+                selection_is_name = stripped[lo..hi] == d.name.label
+            }
         }
         // `k2_attached` only attaches unexpanded derive stubs (`has_span == false`), so a spanned
         // item never has a parent row; `parent_row` only names `container` for those stubs.
@@ -925,6 +933,7 @@ priv fn lsp_index_from_read(
             doc: doc_text,
             span: item_span,
             selection_span: sel_span,
+            selection_is_name,
             parent_def_index: .None,
             container_name: container,
         })

@@ -83,6 +83,47 @@ priv fn lt_hover_has(mut be: LspBackend, uri: str, src: str, off: u64, want: str
     }
 }
 
+test "lsp_backend: a watched edit to a closed target updates both navigation paths" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = std.os.temp_dir(sse_tmp(), "b2-lsp")?
+        defer { std.os.remove_all(root) ?? () }
+        lt_put("$root/package.blood", "Package { name: \"demo\" }\n")?
+        let src = "pub fn caller() -> u8 { rate() }\n"
+        let lib = "pub fn rate() -> u8 { 1u8 }\n"
+        lt_put("$root/main.blood", src)?
+        let lib_path = "$root/lib${blood.host.BLOOD_SOURCE_EXT_ALIAS}"
+        lt_put(lib_path, lib)?
+        let uri = blood.lsp.path_to_uri("$root/main.blood")?
+        let target = blood.lsp.path_to_uri(lib_path)?
+        let root_uri = blood.lsp.path_to_uri(root)?
+        let be = lsp_backend_new(LspBackendConfig { identity: k2r_identity()? })
+        defer lsp_backend_close(mut be)
+        let _ = lsp_backend_handle(mut be, .Initialize { root_uri: .Some(root_uri), root_path: .None, encoding: .Utf16 })
+        lt_assert_clean_diags(lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(uri.clone(), 1, src.clone()) }), uri)
+        let id = blood.lsp.RpcId.Int { value: 1 }
+        let off = lt_find_byte(src, "rate")
+        lt_put(lib_path, "/// π\npub fn cost() -> u8 { 2u8 }\n\n$lib")?
+        let stale = lsp_backend_handle(mut be, .Definition {
+            id: id.clone(), doc: lt_doc(uri.clone(), 1, src.clone()), byte_offset: off, token: 1,
+        })
+        assert stale is .Definition { result: .None, .. }
+        let ignored = lsp_backend_handle(mut be, .DidChangeWatchedFiles { uris: [uri.clone(), "$target.txt"] })
+        assert ignored is .None
+        let changed = lsp_backend_handle(mut be, .DidChangeWatchedFiles { uris: [uri.clone(), target.clone()] })
+        lt_assert_clean_diags(changed, uri)
+        let reply = lsp_backend_handle(mut be, .Definition {
+            id: id.clone(), doc: lt_doc(uri.clone(), 1, src), byte_offset: off, token: 2,
+        })
+        let .Definition { result: .Some(loc), .. } = reply else { assert false; return }
+        assert loc.uri == target && loc.range.start.line == 3 && loc.range.start.character == 7
+        assert loc.range.end.line == 3 && loc.range.end.character == 11
+        let syms = lsp_backend_handle(mut be, .WorkspaceSymbols { id, query: "rate", docs: [], token: 3 })
+        let .WorkspaceSymbols { result, .. } = syms else { assert false; return }
+        assert result.len() == 1 && result[0].location == loc
+    }
+}
+
 test "lsp_backend: scratch isolation, diagnostics, Phase.Access, hover/def/symbols, inline attr, and last-good recovery" {
     if std.os.target_os() > 1u8 { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {

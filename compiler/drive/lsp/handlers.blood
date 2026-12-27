@@ -465,6 +465,17 @@ priv fn lsp_def_location(
     }
     let range = lsp_cached_snapshot_range(be, target.path, target.selection_span, mut cache)
         ?? return .None
+    // A watcher can lag behind a write, or a failed refresh can leave the last-good
+    // index active. Check ordinary labels against the same bytes used for the range.
+    if target.selection_is_name {
+        let .Some(pair) = cache.get_view_str("s:${target.path}") else { return .None }
+        let span = target.selection_span
+        let bytes: [u8] = pair.0
+        let expected: [u8] = target.name
+        if span.hi > bytes.len() || !std.slice.eq(bytes[span.lo..span.hi], expected) {
+            return .None
+        }
+    }
     .Some(blood.lsp.Location { uri, range })
 }
 
@@ -658,6 +669,16 @@ priv fn lsp_backend_handle(
             lsp_refresh(mut be)
         }
         .DidSave { .. } => lsp_refresh(mut be)
+        .DidChangeWatchedFiles { uris } => {
+            // One refresh per batch. Reuse the normal overlay path so unsaved edits win.
+            if be.open_docs.is_empty() { return .None }
+            for uri in uris {
+                let .Some(rel) = lsp_rel_path(be.cfg.root, uri) else { continue }
+                if !blood.host.has_blood_source_ext(rel) || blood.drive_core.pkg_external_dir(rel) { continue }
+                if !be.uri_by_rel.contains_str(rel) { return lsp_refresh(mut be) }
+            }
+            .None
+        }
         .DidClose { uri } => {
             let _ = be.open_docs.remove(uri)
             let _ = be.snapshots.remove(uri)

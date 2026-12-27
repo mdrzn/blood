@@ -57,6 +57,7 @@ priv struct LspDefInfo {
     priv tag: str
     priv is_upstream_std: bool
     priv has_span: bool
+    priv selection_is_name: bool = false
     priv sig: str
     priv doc: str
     priv span: blood.lsp.ByteSpan

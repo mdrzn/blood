@@ -25,6 +25,7 @@ pub enum LspAction {
     DidOpen { doc: OpenDoc },
     DidChange { doc: OpenDoc },
     DidSave { uri: str },
+    DidChangeWatchedFiles { uris: Vec<str> },
     DidClose { uri: str },
     Hover { id: RpcId, doc: OpenDoc, byte_offset: u64, token: u64 },
     Definition { id: RpcId, doc: OpenDoc, byte_offset: u64, token: u64 },
@@ -424,6 +425,21 @@ priv fn handle_notification(mut s: Server, method: str, params_json: str) -> Vec
             .Some(doc) => action_event(LspAction.DidOpen { doc }),
             .None => [],
         }
+    }
+    if method == "workspace/didChangeWatchedFiles" {
+        let params = try {
+            std.json.decode<DidChangeWatchedFilesParams>(params_json)?
+        } catch {
+            std.json.Bad { .. } => return [],
+        }
+        let uris: Vec<str> = []
+        for change in move params.changes {
+            if change.change_type >= 1 && change.change_type <= 3 {
+                uris.push(change.uri)
+            }
+        }
+        if uris.is_empty() { return [] }
+        return action_event(LspAction.DidChangeWatchedFiles { uris })
     }
     if method == "textDocument/didSave" {
         let params: DidSaveTextDocumentParams = try {

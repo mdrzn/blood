@@ -5095,3 +5095,33 @@ pub fn other() {}
         )
     }
 }
+
+test "lsp_backend: workspace symbol cap keeps exact names and prefixes ahead of substring matches" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = std.os.temp_dir(sse_tmp(), "b2-lsp")?
+        defer { std.os.remove_all(root) ?? () }
+        lt_put("$root/package.blood", "Package { name: \"demo\" }\n")?
+        let src = std.text.with_capacity(8192)
+        src.push("namespace demo;\n")
+        for i in 0..blood.lsp.WORKSPACE_SYMBOL_CAP {
+            src.push("pub fn aa_lookup_$i() -> u8 { 0u8 }\n")
+        }
+        src.push("pub fn lookup_fast() -> u8 { 0u8 }\npub fn lookup() -> u8 { 1u8 }\n")
+        lt_put("$root/main.blood", src)?
+        let uri = blood.lsp.path_to_uri("$root/main.blood")?
+        let root_uri = blood.lsp.path_to_uri(root)?
+        let be = lsp_backend_new(LspBackendConfig { identity: k2r_identity()? })
+        defer lsp_backend_close(mut be)
+        let _ = lsp_backend_handle(mut be, .Initialize { root_uri: .Some(root_uri), root_path: .None, encoding: .Utf8 })
+        lt_assert_clean_diags(lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(uri.clone(), 1, src) }), uri)
+        let id = blood.lsp.RpcId.Int { value: 1 }
+        for q in ["lookup", "  LOOKUP  ", "r#lookup", ""] {
+            let reply = lsp_backend_handle(mut be, .WorkspaceSymbols { id: id.clone(), query: q.clone(), docs: [], token: 1 })
+            let .WorkspaceSymbols { result, .. } = reply else { assert false; return }
+            assert result.len() == blood.lsp.WORKSPACE_SYMBOL_CAP
+            assert result.any(|s| s.name == "demo.lookup") == (q != "")
+            assert result.any(|s| s.name == "demo.lookup_fast") == (q != "")
+        }
+    }
+}

@@ -744,28 +744,48 @@ priv fn lsp_backend_handle(
             let raw_needle = std.text.lower(trimmed)
             let needle = std.text.lower(normalize_raw_ident_path(trimmed))
             let has_raw = raw_needle != needle
-            let result: Vec<blood.lsp.SymbolInformation> = []
+            // Select by relevance before the server orders the capped response by name.
+            // Use the short name here while it is still available alongside the display path.
+            let exact: Vec<blood.lsp.SymbolInformation> = []
+            let prefixes: Vec<blood.lsp.SymbolInformation> = []
+            let others: Vec<blood.lsp.SymbolInformation> = []
             let cache: Map<str, (str, blood.lsp.LineIndex)> = Map.new()
             let live_maps: Map<str, blood.lsp.LiveSpanMap> = Map.new()
             for d in be.defs {
                 if d.is_upstream_std || !d.has_span || d.path.len() == 0u64 { continue }
+                let is_exact = false
+                let is_prefix = false
                 if needle != "" {
                     let disp = std.text.lower(d.display)
                     let name = std.text.lower(d.name)
                     let matched = disp.contains(needle) || name.contains(needle)
                         || (has_raw && (disp.contains(raw_needle) || name.contains(raw_needle)))
                     if !matched { continue }
+                    is_exact = disp == needle || name == needle
+                        || (has_raw && (disp == raw_needle || name == raw_needle))
+                    is_prefix = disp.starts_with(needle) || name.starts_with(needle)
+                        || (has_raw && (disp.starts_with(raw_needle) || name.starts_with(raw_needle)))
                 }
                 if lsp_def_location(be, d, mut cache, mut live_maps) is .Some(loc) {
-                    result.push(blood.lsp.SymbolInformation {
+                    let sym = blood.lsp.SymbolInformation {
                         name: d.display.clone(),
                         kind: blood.lsp.def_tag_to_symbol_kind(d.tag),
                         location: loc,
                         container_name: d.container_name.clone(),
-                    })
+                    }
+                    if is_exact { exact.push(move sym) }
+                    else if is_prefix { prefixes.push(move sym) }
+                    else { others.push(move sym) }
                 }
             }
-            blood.lsp.sort_and_cap_workspace_symbols(mut result, blood.lsp.WORKSPACE_SYMBOL_CAP)
+            let result: Vec<blood.lsp.SymbolInformation> = []
+            let groups: Vec<Vec<blood.lsp.SymbolInformation>> = [move exact, move prefixes, move others]
+            for group in move groups {
+                let left = blood.lsp.WORKSPACE_SYMBOL_CAP - result.len()
+                if left == 0 { break }
+                blood.lsp.sort_and_cap_workspace_symbols(mut group, left)
+                for sym in move group { result.push(move sym) }
+            }
             .WorkspaceSymbols { id, result, token }
         }
     }

@@ -318,32 +318,23 @@ priv fn k2_witness_finish_attempt(mut h: K2TestHost, id: blood_core.DefId, name:
                 false
             }
         }
-        .Skipped => {
-            // A runtime skip did not exercise the test; keep the saved witness for a later run.
-            // Revoke any stale cached pass on writable stores (matching non-witness skips and
-            // `extra_revoke_choices`); `RevokeOnly` only revokes `Failed`/`Crash`/`Timeout`.
-            let revoke = cacheable && match h.verdicts {
-                .On(store) => match store.access {
-                    .ReadWrite | .WriteOnly => true
-                    .RevokeOnly { .. } | .ReadOnly => false
+        .Skipped | .Complete | .Drift => {
+            if obs.stop is .Skipped {
+                // A saved case runs before the requested sequence. Keep it on disk, but let
+                // the normal run reach any earlier failures and save its own witness.
+                let revoke = cacheable && match h.verdicts {
+                    .On(store) => match store.access {
+                        .ReadWrite | .WriteOnly => true
+                        .RevokeOnly { .. } | .ReadOnly => false
+                    }
+                    .Off => false
                 }
-                .Off => false
-            }
-            if revoke { h.extra_revoke_choices.push((id_text.clone(), name.clone())) }
-            let _ = h.witness_kept.insert(id_text)
-            false
-        }
-        .Complete => {
-            let _ = test_witness_remove(h.db, k2_witness_scope(h, id), sw.hash)
-            k2_dedup_failed_replay(mut h, id, name, sw, obs.engine, base_engine, vm_only)
-            let _ = h.witness_tried.insert(tried_key)
-            let _ = h.witness_force_fresh.insert(id_text.clone())
-            h.witness_attempts.insert(id_text.clone(), (h.witness_attempts.lookup(id_text) ?? 0u64) + 1u64)
-            true
-        }
-        .Drift => {
-            if test_witness_remove(h.db, k2_witness_scope(h, id), sw.hash) {
-                provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln("witness retired (${name}): drifted") }
+                if revoke { h.extra_revoke_choices.push((id_text.clone(), name.clone())) }
+            } else {
+                let removed = test_witness_remove(h.db, k2_witness_scope(h, id), sw.hash)
+                if removed && obs.stop is .Drift {
+                    provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln("witness retired (${name}): drifted") }
+                }
             }
             k2_dedup_failed_replay(mut h, id, name, sw, obs.engine, base_engine, vm_only)
             let _ = h.witness_tried.insert(tried_key)

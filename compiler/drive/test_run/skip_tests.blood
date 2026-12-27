@@ -307,9 +307,10 @@ test "runtime skip batch observation tracks case_index, rejects out-of-range ind
     assert reconciled.stop is .Failed && reconciled.detail.contains("skipped") && reconciled.detail.contains("exit 1")
 }
 
-test "runtime skip keeps saved replay witnesses and does not trigger implicit replay fallback" {
+test "skipping a saved witness requires a fresh run and preserves the witness on disk" {
     let vm_skip = blood.runner.TestObservation { engine: .Vm, stop: .Skipped, ran: 1, detail: "no daemon" }
     let native_skip = blood.runner.TestObservation { engine: .Native, stop: .Skipped, ran: 1, detail: "no daemon" }
+    // The separate --failed log replay still treats a runtime skip as terminal.
     assert !k2_implicit_replay_should_fallback(vm_skip, .Auto, false)
     assert !k2_implicit_replay_should_fallback(vm_skip, .Auto, true)
     assert !k2_implicit_replay_should_fallback(native_skip, .Native, false)
@@ -328,8 +329,11 @@ test "runtime skip keeps saved replay witnesses and does not trigger implicit re
             return
         }
         let witness = SavedTestWitness { hash: saved_hash, kind: .StrictDraws, seed: 7, draws: [3, 1] }
-        assert !k2_witness_finish_attempt(mut host, def_id, "app.t", witness, vm_skip, .Auto, false, true)
-        assert host.witness_kept.contains("44:1")
+        assert k2_witness_finish_attempt(mut host, def_id, "app.t", witness, vm_skip, .Auto, false, true)
+        assert !host.witness_kept.contains("44:1")
+        assert host.witness_tried.contains("44:1#${witness.hash}")
+        assert host.witness_force_fresh.contains("44:1")
+        assert host.witness_attempts.lookup("44:1") == .Some(1u64)
         assert host.extra_revoke_choices.len() == 0
         assert tw_load(db, scope).len() == 1
         let vroot = std.test.TempDir.path(tmp)
@@ -343,7 +347,7 @@ test "runtime skip keeps saved replay witnesses and does not trigger implicit re
         for (tag, access, cacheable, want_revokes) in move access_cases {
             host.extra_revoke_choices.clear()
             host.verdicts = k2_verdicts_open("$vroot/v_$tag", "", access, blood.zero_hash(), blood.zero_hash())
-            assert !k2_witness_finish_attempt(mut host, def_id, "app.t", witness, vm_skip, .Auto, false, cacheable)
+            assert k2_witness_finish_attempt(mut host, def_id, "app.t", witness, vm_skip, .Auto, false, cacheable)
             assert host.extra_revoke_choices.len() == want_revokes
             assert want_revokes == 0 || (host.extra_revoke_choices[0].0 == "44:1" && host.extra_revoke_choices[0].1 == "app.t")
             assert tw_load(db, scope).len() == 1
@@ -351,33 +355,7 @@ test "runtime skip keeps saved replay witnesses and does not trigger implicit re
     }
 }
 
-test "runtime skip works end to end across VM, native, and JSON and is never cached as a pass" {
-    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
-        let env_keys: Vec<str> = [
-            "BLOOD_DEV_BACKEND",
-            "BLOOD_DEV_STRICT",
-            "BLOOD_DEV_JIT",
-            "BLOOD_OBJ_CACHE",
-            "BLOOD_NO_VERDICT_CACHE",
-            "BLOOD_QUERY_V2_COLD",
-            "BLOOD_RT_SCRUB",
-            "BLOOD_RT_NOCACHE",
-        ]
-        for knob in BP_QUIET_KNOBS { env_keys.push(knob.clone()) }
-        let saved_env = bp_save_env(env_keys)
-        defer { bp_restore_env(saved_env) }
-        let saved_dev = bp_save_env(["BLOOD_DEV_BACKEND", "BLOOD_DEV_STRICT", "BLOOD_DEV_JIT"])
-        let saved_jit = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_DEV_JIT") } ?? ""
-        let saved_scrub = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_RT_SCRUB") } ?? ""
-        let saved_nocache = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_RT_NOCACHE") } ?? ""
-        for knob in BP_QUIET_KNOBS { bp_unsetenv(knob) }
-        bp_unsetenv("BLOOD_NO_VERDICT_CACHE")
-        bp_unsetenv("BLOOD_QUERY_V2_COLD")
-        blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", "0")
-
-        let dir = std.os.temp_dir(sse_tmp(), "blood-runtime-skip")?
-        defer { std.os.remove_all(dir) ?? () }
-        let std_src = """
+priv const SKIP_TEST_STD: str = """
 namespace std
 pub service std.test.Asserts { fn check(site: u64, ok: bool) }
 pub layer std.test.RecordAsserts: std.test.Asserts { fn check(site: u64, ok: bool) = @intrinsic("test_check") }
@@ -446,7 +424,57 @@ pub fn std.rt.str_equal(left: str, right: str) -> bool {
     true
 }
 """
-        assert qv2_std_source(dir, std_src)? == 0
+
+test "a skipped saved witness cannot hide an earlier failing seed in the requested run" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !test_witness_supported_os() { return }
+        let quiet = lc_quiet()
+        defer { lc_restore(quiet) }
+        let dir = std.os.temp_dir(sse_tmp(), "blood-skip-sweep")?
+        defer { std.os.remove_all(dir) ?? () }
+        assert qv2_std_source(dir, SKIP_TEST_STD)? == 0
+        let root = tw_seeded_app(dir, "namespace app;\ntest \"s\" (seed: u64) { assert seed != 6u64 }\n")?
+        let disk = blood.drive_core.system_disk()
+        let req = TestRequest {}
+        let first = tw_remembered_fs(mut disk, dir, root, req, false, true)?
+        assert first.failed == 1 && first.choices[0].observation is .Some(o) && o.seed == .Some(6u64)
+        tw_write_suite(root, "namespace app;\ntest \"s\" (seed: u64) { if seed == 6 { std.test.skip(\"no fixture\") }; assert seed != 2u64 }\n")?
+        let next = tw_remembered_fs(mut disk, dir, root, req, false, true)?
+        assert next.failed == 1 && next.skipped == 0
+        assert next.choices[0].observation is .Some(o) && o.seed == .Some(2u64)
+        let explicit = TestRequest { cases: .Seeds { span: blood.runner.SimSpan { start: 6, count: 1 } } }
+        let single = tw_remembered_fs(mut disk, dir, root, explicit, false, true)?
+        assert single.ok && single.skipped == 1
+    }
+}
+
+test "runtime skip works end to end across VM, native, and JSON and is never cached as a pass" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let env_keys: Vec<str> = [
+            "BLOOD_DEV_BACKEND",
+            "BLOOD_DEV_STRICT",
+            "BLOOD_DEV_JIT",
+            "BLOOD_OBJ_CACHE",
+            "BLOOD_NO_VERDICT_CACHE",
+            "BLOOD_QUERY_V2_COLD",
+            "BLOOD_RT_SCRUB",
+            "BLOOD_RT_NOCACHE",
+        ]
+        for knob in BP_QUIET_KNOBS { env_keys.push(knob.clone()) }
+        let saved_env = bp_save_env(env_keys)
+        defer { bp_restore_env(saved_env) }
+        let saved_dev = bp_save_env(["BLOOD_DEV_BACKEND", "BLOOD_DEV_STRICT", "BLOOD_DEV_JIT"])
+        let saved_jit = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_DEV_JIT") } ?? ""
+        let saved_scrub = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_RT_SCRUB") } ?? ""
+        let saved_nocache = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_RT_NOCACHE") } ?? ""
+        for knob in BP_QUIET_KNOBS { bp_unsetenv(knob) }
+        bp_unsetenv("BLOOD_NO_VERDICT_CACHE")
+        bp_unsetenv("BLOOD_QUERY_V2_COLD")
+        blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", "0")
+
+        let dir = std.os.temp_dir(sse_tmp(), "blood-runtime-skip")?
+        defer { std.os.remove_all(dir) ?? () }
+        assert qv2_std_source(dir, SKIP_TEST_STD)? == 0
         let root = "$dir/app"
         std.os.mkdir_all("$root/src")?
         std.sys.Fs.write("$root/package.blood", std.bytes.of_str("Package { name: \"app\", version: \"0.1.0\" }\n"))?

@@ -390,7 +390,8 @@ priv fn query_std_stage_profiled(lib: QueryStd, delta: blood.ingest.IngestDelta,
     let cand = blood.ingest.stage_profiled(delta, rule, workers, .Some(move names), mut prof, meta, .Skip)?
     // Projection-only callers (`blood rewrite`) read `cand.index` and check `first_collision`
     // directly, so skip cloning mounted `std` store records and moves into `cand`.
-    if meta is .Projection || cand.faults.len() != 0 { return cand }
+    // A partial import still needs the mounted rows for references from surviving bindings.
+    if meta is .Projection || (cand.faults.len() != 0 && cand.rule is .WhenClean) { return cand }
     let .Some(clashes) = query_std_collision_faults(files.view_of(), cand) else {
         fail blood.drive_core.Corrupt { what: "standard-library name collision", at: 0 }
     }
@@ -399,7 +400,7 @@ priv fn query_std_stage_profiled(lib: QueryStd, delta: blood.ingest.IngestDelta,
         cand.records = []
         cand.projections = Map.new()
         cand.checkout_files = []
-        cand.faults = move clashes
+        cand.faults.append_move(move clashes)
         cand.rule = .WhenClean
         return cand
     }

@@ -14,7 +14,9 @@
 ///   `HEAD` exists or opening fails, isolates onto a private temporary scratch store via
 ///   `scratch_work_dir` (deleted by `lsp_backend_close`) with `request.cache_dir = ""` so the
 ///   workspace and `--db` are never modified or locked exclusively.
-/// - **Last-good index preservation:** parse/lex/import faults emit hydrated `Diagnostic`s
+/// - **Last-good index preservation:** until a complete bind, parse or unbound-name faults
+///   leave a fresh index for declarations with fully bound dependencies. After a successful
+///   bind, parse/lex/import faults emit hydrated `Diagnostic`s
 ///   immediately while retaining `snapshots`, `defs`, `defs_by_path`, and `expr_targets` so
 ///   `hover`, `definition`, and `documentSymbol` stay responsive on surrounding lines via
 ///   `blood.lsp.map_unchanged_offset_to_old` and `blood.lsp.map_offset_to_old`.
@@ -112,7 +114,7 @@ priv struct LspBackend {
     /// `LspDefInfo.def_index` (index into `defs`) and populated only for loaded open-document
     /// definitions so closed definitions do not pay an inline `Map` header.
     priv expr_targets: Map<u64, Map<u32, u64>> = Map.new()
-    priv has_indexed: bool = false
+    priv has_complete_index: bool = false
 }
 
 priv fn lsp_backend_new(move cfg: LspBackendConfig) -> LspBackend {

@@ -332,7 +332,7 @@ test "lsp_backend: symlinked root preserves client URI and UTF-16/UTF-8 non-ASCI
             .Some((_, diags)) => assert diags.len() == 0u64
             .None => assert false
         }
-        assert be_sub.has_indexed && be_sub.cfg.root == lsp_resolve_path(real_root)
+        assert be_sub.has_complete_index && be_sub.cfg.root == lsp_resolve_path(real_root)
 
         let be = lsp_backend_new(LspBackendConfig { identity: id })
         defer lsp_backend_close(mut be)
@@ -712,7 +712,6 @@ test "lsp_backend: hover escapes triple backticks in signature, trims with --- s
         let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 5, b: 6, c: 7, d: 8 }, "")?
         let be = lsp_backend_new(LspBackendConfig { identity: id })
         defer lsp_backend_close(mut be)
-        be.has_indexed = true
         be.encoding = .Utf8
         be.defs = [LspDefInfo {
             id: blood_core.DefId { hi: 1u64, lo: 1u64 },
@@ -1201,6 +1200,16 @@ test "lsp_backend: warm store with mounted std-store uses checkout_edit without 
             assert cdiags.any { d => d.code == .Some("duplicate_definition") }
             ver += 1
         }
+
+        // A fresh session with one unbound item still needs the mounted std declarations.
+        let startup = lsp_backend_new(be.cfg.clone())
+        defer lsp_backend_close(mut startup)
+        let broken = "${main_src}pub fn unfinished() -> u64 { missing() }\n"
+        let opened = lsp_backend_handle(mut startup, .DidOpen { doc: lt_doc(err_uri.clone(), 1, broken.clone()) })
+        let .Some((.Some(1), errors)) = lt_diags_for(opened, err_uri) else { assert false; return }
+        assert errors.any { d => d.code == .Some("unbound_name") }
+        assert lt_hover_has(mut startup, err_uri, broken, dbl_off, "dbl", "Doubles a number")
+        assert lt_hover_has(mut startup, err_uri, broken, inc_off, "inc", "Increments a counter")
 
         assert lt_tree_eq(lt_tree_snapshot(db)?.view_of(), db_before.view_of())
         assert lt_tree_eq(lt_tree_snapshot(sysroot)?.view_of(), sysroot_before.view_of())
@@ -2064,7 +2073,7 @@ test "lsp_backend: unsaved new file on warm store with mounted std-store checks 
 
         // Closing the only unsaved file clears state cleanly and leaves disk untouched.
         let _ = lsp_backend_handle(mut be, .DidClose { uri: new_uri })
-        assert !be.has_indexed && be.defs.len() == 0u64
+        assert !be.has_complete_index && be.defs.len() == 0u64
         assert lt_tree_eq(lt_tree_snapshot(db)?.view_of(), db_before.view_of())
         assert lt_tree_eq(lt_tree_snapshot(sysroot)?.view_of(), sysroot_before.view_of())
         assert lt_tree_eq(lt_tree_snapshot(app)?.view_of(), app_before.view_of())
@@ -2106,7 +2115,7 @@ test "lsp_backend: outside-workspace, untitled, symlink-escape, and non-member u
             .Some((_, diags)) => assert diags.len() == 0u64
             .None => assert false
         }
-        assert !be.has_indexed
+        assert !be.has_complete_index
 
         // Open valid member file plus untitled, symlink-escape, stray root, nested-package, and hidden URIs.
         let _ = lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(untitled_uri.clone(), 1i64, "namespace pkg_a\npub fn u() -> u8 { \"bad\" }\n") })
@@ -2194,7 +2203,7 @@ test "lsp_backend: overlays never replace cached external dependencies under .bl
         let dep_uri = blood.lsp.path_to_uri("$root/$dep_rel")?
         let main_uri = blood.lsp.path_to_uri("$root/src/main.blood")?
         let _ = lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(dep_uri.clone(), 1i64, dep_tamper) })
-        assert !be.has_indexed
+        assert !be.has_complete_index
         let r_main = lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(main_uri.clone(), 1i64, local_disk) })
         match lt_diags_for(r_main, main_uri) {
             .Some((_, diags)) => assert diags.len() == 0u64
@@ -2253,7 +2262,7 @@ test "lsp_backend: closing last unsaved workspace buffer while untitled and outs
             .Diagnostics { active_uris: .Some(active), .. } => assert !active.contains_str(new_uri)
             _ => assert false
         }
-        assert !be.has_indexed && be.defs.len() == 0u64
+        assert !be.has_complete_index && be.defs.len() == 0u64
         assert !be.uri_by_rel.contains_str("new.blood") && !be.defs_by_path.contains_str("new.blood")
         match lsp_backend_handle(mut be, .WorkspaceSymbols { id: id_rpc.clone(), query: "ghost_sym", docs: [], token: 2u64 }) {
             .WorkspaceSymbols { result, .. } => assert result.len() == 0u64
@@ -2313,7 +2322,7 @@ test "lsp_backend: normalized URI aliases, dangling final symlink rejection, and
         // exclude it) is rejected cleanly and never leaks `leaked_link` into defs, symbols, or diags.
         let main_uri = blood.lsp.path_to_uri("$ws/pkg_a/src/main.blood")?
         let _ = lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(main_uri.clone(), 1i64, main_src) })
-        assert be.has_indexed
+        assert be.has_complete_index
         let dangling_path = "$ws/pkg_a/src/dangling_final.blood"
         std.sys.Fs.symlink("$outside/missing_target.blood", dangling_path)?
         let dangling_uri = blood.lsp.path_to_uri(dangling_path)?
@@ -5093,5 +5102,102 @@ pub fn other() {}
             lt_def_at(mut be, main_uri, 1, src, plain_call),
             main_uri, src, plain_def, 5,
         )
+    }
+}
+
+test "the LSP indexes healthy files despite a syntax error or unbound name at startup" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = std.os.temp_dir(sse_tmp(), "lsp-startup")?
+        defer { std.os.remove_all(root) ?? () }
+        lt_put("$root/package.blood", "Package { name: \"app\" }\n")?
+        let main = "pub fn main() -> u8 { answer() }\n"
+        let lib = "/// The answer.\npub fn answer() -> u8 { 42 }\n"
+        lt_put("$root/main.blood", main)?
+        lt_put("$root/lib.blood", lib)?
+        let main_uri = blood.lsp.path_to_uri("$root/main.blood")?
+        let lib_uri = blood.lsp.path_to_uri("$root/lib.blood")?
+        let bad_uri = blood.lsp.path_to_uri("$root/scratch.blood")?
+        let call = lt_find_byte(main, "answer")
+        let name = lt_find_byte(lib, "answer()")
+        let id = blood.lsp.RpcId.Int { value: 1 }
+
+        for (src, code) in [
+            ("pub fn broken( {\n", "syntax_error"),
+            ("pub fn broken() -> u8 { missing() }\n", "unbound_name"),
+        ] {
+            lt_put("$root/scratch.blood", src)?
+            let be = lsp_backend_new(LspBackendConfig { root: root.clone(), identity: k2r_identity()? })
+            defer lsp_backend_close(mut be)
+            let doc = lt_doc(main_uri.clone(), 1, main.clone())
+            let reply = lsp_backend_handle(mut be, .DidOpen { doc: doc.clone() })
+            lt_assert_clean_diags(reply, main_uri)
+            assert lt_diags_for(reply, bad_uri) is .Some((.None, ds)) && ds.len() > 0 && ds[0].code == .Some(code.clone())
+            assert lt_hover_has(mut be, main_uri, main, call, "answer", "The answer.")
+            lt_assert_loc_at(lt_def_at(mut be, main_uri, 1, main, call), lib_uri, lib, name, 6)
+            let outline = lsp_backend_handle(mut be, .DocumentSymbols { id: id.clone(), doc, token: 2 })
+            assert outline is .DocumentSymbols { result, .. } && lt_sym_has(result, "main")
+            let symbols = lsp_backend_handle(mut be, .WorkspaceSymbols { id: id.clone(), query: "", docs: [], token: 3 })
+            assert symbols is .WorkspaceSymbols { result, .. } && result.len() == 2
+
+            // Opening another file and editing it must update both ends of a cross-file lookup.
+            let edited = "\npub fn answer() -> u8 { main() }\n"
+            let next = lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(lib_uri.clone(), 1, edited.clone()) })
+            assert lt_diags_for(next, bad_uri) is .Some((.None, ds)) && ds.len() > 0 && ds[0].code == .Some(code.clone())
+            lt_assert_loc_at(lt_def_at(mut be, main_uri, 1, main, call), lib_uri, edited, lt_find_byte(edited, "answer"), 6)
+            lt_assert_loc_at(lt_def_at(mut be, lib_uri, 1, edited, lt_find_byte(edited, "main")), main_uri, main, lt_find_byte(main, "main"), 4)
+
+            let clash = "pub fn answer() -> u8 { 9 }\n"
+            let duplicate = lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(bad_uri.clone(), 1, clash) })
+            assert lt_diags_for(duplicate, bad_uri) is .Some((.Some(1), ds)) && !ds.is_empty()
+            assert lt_def_at(mut be, main_uri, 1, main, call) is .None
+
+            let fixed = "pub fn fixed() -> u8 { answer() }\n"
+            let clean = lsp_backend_handle(mut be, .DidChange { doc: lt_doc(bad_uri.clone(), 2, fixed.clone()) })
+            lt_assert_clean_diags(clean, bad_uri)
+            lt_assert_loc_at(lt_def_at(mut be, bad_uri, 2, fixed, lt_find_byte(fixed, "answer")), lib_uri, edited, lt_find_byte(edited, "answer"), 6)
+
+            // After the first complete bind, a broken edit preserves the last good snapshot.
+            let unfinished = "${fixed}pub fn more( {\n"
+            let changed = lsp_backend_handle(mut be, .DidChange { doc: lt_doc(bad_uri.clone(), 3, unfinished.clone()) })
+            assert lt_diags_for(changed, bad_uri) is .Some((.Some(3), ds)) && !ds.is_empty()
+            assert lt_hover_at(mut be, bad_uri, 3, unfinished, lt_find_byte(fixed, "answer")) is .Some(h) && h.range is .None
+        }
+    }
+}
+
+test "the LSP omits unbound declarations and their callers at startup on a warm store" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "lsp-startup-warm")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        let db = "$dir/db"
+        std.os.mkdir_all(root)?
+        lt_put("$root/package.blood", "Package { name: \"app\" }\n")?
+        let src = "pub fn main() -> u8 { mid() }\npub fn usable() -> u8 { ok() }\n"
+        let lib = "pub fn ok() -> u8 { 1 }\npub fn mid() -> u8 { broken() }\n"
+        let clean = "${lib}pub fn broken() -> u8 { 2 }\n"
+        lt_put("$root/main.blood", src)?
+        lt_put("$root/lib.blood", clean)?
+        let identity = k2r_identity()?
+        let daemon = daemon_state_new()
+        defer daemon_state_close(mut daemon)
+        let prof = blood.drive_core.RunProfile.off()
+        let inv = k2r_inv(db.clone(), .Check { names: [] })
+        let checked = qv2_run_resident(mut daemon, inv, root, mut QueryStd {}, identity, mut prof)?
+        assert checked.code == 0
+        let before = lt_tree_snapshot(db)?
+        let be = lsp_backend_new(LspBackendConfig { root: root.clone(), db: db.clone(), identity })
+        defer lsp_backend_close(mut be)
+        let uri = blood.lsp.path_to_uri("$root/main.blood")?
+        let target = blood.lsp.path_to_uri("$root/lib.blood")?
+        lt_put("$root/lib.blood", "${lib}pub fn broken() -> u8 { missing() }\n")?
+        let reply = lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(uri.clone(), 1, src.clone()) })
+        assert lt_diags_for(reply, target) is .Some((.None, ds)) && ds.len() > 0 && ds[0].code == .Some("unbound_name")
+        assert lt_def_at(mut be, uri, 1, src, lt_find_byte(src, "mid")) is .None
+        lt_assert_loc_at(lt_def_at(mut be, uri, 1, src, lt_find_byte(src, "ok")), target, lib, lt_find_byte(lib, "ok"), 2)
+        assert be.scratch_db is .None
+        assert lt_tree_eq(before.view_of(), lt_tree_snapshot(db)?.view_of())
     }
 }

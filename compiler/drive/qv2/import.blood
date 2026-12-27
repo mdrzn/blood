@@ -1416,19 +1416,54 @@ pub fn import_query_edits(mut owner: blood.store_v2.Session, lib: QueryStd, delt
     import_query_edits_profiled(mut owner, lib, delta, rule, continuity, workers, packages, mut registry, mut sites, mut off, test_paths)?
 }
 
+/// Only read-only navigation may use a partial batch. Keep the original faults
+/// even if a later step cannot convert the surviving bindings to edits.
+priv enum ImportPolicy {
+    Complete(blood.ingest.CommitRule)
+    Navigation(Vec<blood.ingest.LocatedFault>)
+}
+
 /// Same as `import_query_edits`, charging `StageParse`..`StageImport` to `prof`.
 /// Call with an active `prof` only inside a `FallbackFullStage` span.
 priv fn import_query_edits_profiled(mut owner: blood.store_v2.Session, lib: QueryStd, delta: blood.ingest.IngestDelta, rule: blood.ingest.CommitRule, continuity: Vec<Continuity>, workers: u64, packages: Map<blood.PackageId, str>, mut registry: Vec<V2Decl>, mut sites: ImportSites, mut prof: blood.drive_core.RunProfile, test_paths: Set<str> = Set.new()) -> Vec<blood_core.EditOp> needs { std.sys.Fs } fails { ImportFault } {
     let index = blood.query.MethodIndex {}
-    import_query_batch_profiled(mut owner, lib, delta, rule, continuity, workers, packages, mut registry, mut sites, mut index, .None, mut prof, test_paths)?
+    let policy = ImportPolicy.Complete(rule)
+    import_query_batch_profiled(mut owner, lib, delta, mut policy, continuity, workers, packages, mut registry, mut sites, mut index, .None, mut prof, test_paths)?
 }
 
 fn import_query_batch(mut owner: blood.store_v2.Session, lib: QueryStd, delta: blood.ingest.IngestDelta, rule: blood.ingest.CommitRule, continuity: Vec<Continuity>, workers: u64, packages: Map<blood.PackageId, str>, mut registry: Vec<V2Decl>, mut sites: ImportSites, mut index: blood.query.MethodIndex, move frozen: Option<blood.ingest.FrozenNames>, test_paths: Set<str> = Set.new()) -> Vec<blood_core.EditOp> needs { std.sys.Fs } fails { ImportFault } {
     let off = blood.drive_core.RunProfile.off()
-    import_query_batch_profiled(mut owner, lib, delta, rule, continuity, workers, packages, mut registry, mut sites, mut index, move frozen, mut off, test_paths)?
+    let policy = ImportPolicy.Complete(rule)
+    import_query_batch_profiled(mut owner, lib, delta, mut policy, continuity, workers, packages, mut registry, mut sites, mut index, move frozen, mut off, test_paths)?
 }
 
-priv fn import_query_batch_profiled(mut owner: blood.store_v2.Session, lib: QueryStd, delta: blood.ingest.IngestDelta, rule: blood.ingest.CommitRule, continuity: Vec<Continuity>, workers: u64, packages: Map<blood.PackageId, str>, mut registry: Vec<V2Decl>, mut sites: ImportSites, mut index: blood.query.MethodIndex, move frozen: Option<blood.ingest.FrozenNames>, mut prof: blood.drive_core.RunProfile, test_paths: Set<str> = Set.new()) -> Vec<blood_core.EditOp> needs { std.sys.Fs } fails { ImportFault } {
+/// Follow only successfully bound declarations in a partial, full-workspace import.
+/// A failed declaration can still own a name in M1. Remove callers of missing M2
+/// bindings transitively, without rebinding a call to a different visible name.
+priv fn retain_bound_declarations(mut moves: Vec<blood.ingest.Move>) {
+    let bound = Set.new<blood.ingest.Lineage>()
+    let callers = Map.new<blood.ingest.Lineage, Vec<blood.ingest.Lineage>>()
+    for op in moves {
+        let .Set { binding } = op else { continue }
+        let _ = bound.insert(binding.lineage)
+        for target in binding.targets {
+            if target is .Follow { lineage } {
+                callers.push_entry(lineage, binding.lineage)
+            }
+        }
+    }
+    let missing = [key for key in callers.keys_view() if !bound.contains(key)]
+    loop {
+        let key = missing.pop() ?? break
+        let .Some(users) = callers.get_view(key) else { continue }
+        for user in users {
+            if bound.remove(user) { missing.push(user) }
+        }
+    }
+    moves.retain { op => op is .Set { binding } && bound.contains(binding.lineage) }
+}
+
+priv fn import_query_batch_profiled(mut owner: blood.store_v2.Session, lib: QueryStd, delta: blood.ingest.IngestDelta, mut policy: ImportPolicy, continuity: Vec<Continuity>, workers: u64, packages: Map<blood.PackageId, str>, mut registry: Vec<V2Decl>, mut sites: ImportSites, mut index: blood.query.MethodIndex, move frozen: Option<blood.ingest.FrozenNames>, mut prof: blood.drive_core.RunProfile, test_paths: Set<str> = Set.new()) -> Vec<blood_core.EditOp> needs { std.sys.Fs } fails { ImportFault } {
     let pkgs = delta.pkgs.clone()
     let keep_library = frozen is .Some
     if keep_library && continuity.len() != 0 { fail ImportFault.Query(.Invalid) }
@@ -1462,6 +1497,10 @@ priv fn import_query_batch_profiled(mut owner: blood.store_v2.Session, lib: Quer
     }
 
     // ---- the real binder: one capture, one candidate, no K1 cache ----------------------------
+    let rule: blood.ingest.CommitRule = match policy {
+        .Complete(rule) => rule
+        .Navigation => .Always
+    }
     let has_frozen = frozen is .Some
     let cand = try {
         if frozen is .Some(names) {
@@ -1474,7 +1513,12 @@ priv fn import_query_batch_profiled(mut owner: blood.store_v2.Session, lib: Quer
         blood.Unsupported { .. } => fail ImportFault.Query(.Unavailable)
     }
     if cand.faults.len() > 0 {
-        fail ImportFault.Rejected(move cand.faults)
+        if policy is .Complete || keep_library || cand.rule is .WhenClean
+            || !cand.faults.all({ f => qv2_is_whole_file_parse(f) || qv2_is_unbound_only(f) }) {
+            fail ImportFault.Rejected(move cand.faults)
+        }
+        policy = .Navigation(std.mem.take(mut cand.faults))
+        retain_bound_declarations(mut cand.moves)
     }
 
     let import_span = if has_frozen { blood.drive_core.ProfileSpan.Off } else { blood.drive_core.start_span(mut prof, .StageImport) }

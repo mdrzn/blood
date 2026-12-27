@@ -52,7 +52,7 @@ priv fn lsp_clear_index(mut be: LspBackend) {
     be.snapshots = blood.lsp.SnapshotStore.new()
     be.nav_by_uri = Map.new()
     be.uri_by_rel = Map.new()
-    be.has_indexed = false
+    be.has_complete_index = false
 }
 
 priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
@@ -90,6 +90,9 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
         lsp_clear_index(mut be)
         return lsp_build_diag_reply(be.open_docs, Map.new())
     }
+    // A partial index is valid only for the capture that produced it. In particular,
+    // a later conflict must not pick a winner from a previous incomplete bind.
+    if !be.has_complete_index { lsp_clear_index(mut be) }
 
     let disk = blood.drive_core.system_disk()
     let found = query_v2_discover_with_overlays(mut disk, be.cfg.root, true, open_rels.view_of(), qv2_discover_image(be.cfg.identity, false, qv2_cache_mode()))
@@ -182,6 +185,8 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
                 mut ce_changed, mut ce_prof, mut ce_fallback, mut ce_decls, mut ce_sites,
             ) {
                 .Patch(edits) => .Some(move edits)
+                // Only a full bind can produce a fresh index for an incomplete workspace.
+                .Rejected if !be.has_complete_index => .None
                 .Rejected { faults, delta } => {
                     qv2_splice_delta(mut capture.delta, move delta)
                     let _ = blood.query.ResidentState.put_session(mut be.resident, move owner)
@@ -256,8 +261,8 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
             staged_edit = qv2_edited_from_staged(be.cfg.db, pre_edit_pin, request, sites)
         }
     }
+    let pending: blood.lsp.LspReply = .None
     let imported: Vec<blood_core.EditOp> = if patch is .Some(edits) { edits } else {
-        let kept_delta = qv2_capture_copy(capture.delta)
         let load_err: Option<str> = try {
             be.std_lib.load(mut disk, std_cache)?
             .None
@@ -271,13 +276,25 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
             return .None
         }
         sites = ImportSites {}
-        let imported_edits: Vec<blood_core.EditOp> = try {
-            import_query_edits(mut owner, be.std_lib, kept_delta, .WhenClean, [], workers, program.names, mut decls, mut sites, capture.test_paths)?
-        } catch {
-            fault => {
+        let policy: ImportPolicy = if be.has_complete_index { .Complete(.WhenClean) } else { .Navigation([]) }
+        let index = blood.query.MethodIndex {}
+        let profile = blood.drive_core.RunProfile.off()
+        let attempt = try import_query_batch_profiled(
+            mut owner, be.std_lib, capture.delta, mut policy, [], workers, program.names,
+            mut decls, mut sites, mut index, .None, mut profile, capture.test_paths,
+        )
+        if move policy is .Navigation(rows) && !rows.is_empty() {
+            if enrich_migration_hints(disk, .Rejected(move rows)) is .Rejected(faults) {
+                pending = lsp_located_faults_reply(be, faults, capture.delta, uri_by_rel, upstream_paths)
+            }
+        }
+        let imported_edits = match move attempt {
+            .Ok(edits) => move edits
+            .Err(fault) => {
                 if !(fault is .Query(_)) {
                     let _ = blood.query.ResidentState.put_session(mut be.resident, move owner)
                 }
+                if pending is .Diagnostics { return pending }
                 return match enrich_migration_hints(disk, move fault) {
                     .Rejected(rows) => lsp_located_faults_reply(be, rows, capture.delta, uri_by_rel, upstream_paths)
                     .Duplicate(name) => {
@@ -302,7 +319,7 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
     sites.library.prefix = .None
     if (try blood.query.ingest_mounted(mut owner, move imported, move prefix)) is .Err(qf) {
         lsp_log("ingest failed: ${qv2_query_fault_text(qf)}")
-        return .None
+        return pending
     }
     let ct_key = blood.query.close_target_key()
     if request.parameters.get_cloned(ct_key) is .Some(raw_ct) {
@@ -316,7 +333,7 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
         .Ok(p) => p
         .Err(qf) => {
             lsp_log("pin checkout failed: ${qv2_query_fault_text(qf)}")
-            return .None
+            return pending
         }
     }
     let lazy_decls = overlay_used || lazy_catalog_used
@@ -339,7 +356,7 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
         .Ok(r) => r
         .Err(qf) => {
             lsp_log("read open failed: ${qv2_query_fault_text(qf)}")
-            return .None
+            return pending
         }
     }
     let idx_err: Option<blood.query.QueryFault> = try {
@@ -350,8 +367,15 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
     }
     if idx_err is .Some(qf) {
         lsp_log("index failed: ${qv2_query_fault_text(qf)}")
-        return .None
+        return pending
     }
+
+    // Never run checks on the reduced declaration set. Diagnostics come from the original bind.
+    if pending is .Diagnostics {
+        let _ = blood.query.ResidentState.put_session(mut be.resident, move owner)
+        return pending
+    }
+    be.has_complete_index = true
 
     // Request `Phase.Access` (matching `Command.Check` in `qv2_host_roots`) so ownership, borrow,
     // and linearity diagnostics are produced alongside `.Check` / `.Contract`.
@@ -676,20 +700,12 @@ priv fn lsp_backend_handle(
         }
         .Hover { id, doc, byte_offset, token } => {
             lsp_ensure_roots(mut be)
-            let result: Option<blood.lsp.Hover> = if !be.has_indexed {
-                .None
-            } else {
-                lsp_resolve_hover(be, doc, byte_offset)
-            }
+            let result = lsp_resolve_hover(be, doc, byte_offset)
             .Hover { id, result, token }
         }
         .Definition { id, doc, byte_offset, token } => {
             lsp_ensure_roots(mut be)
-            let result: Option<blood.lsp.Location> = if !be.has_indexed {
-                .None
-            } else {
-                lsp_resolve_definition(be, doc, byte_offset)
-            }
+            let result = lsp_resolve_definition(be, doc, byte_offset)
             .Definition { id, result, token }
         }
         .DocumentSymbols { id, doc, token } => {

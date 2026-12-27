@@ -954,5 +954,4 @@ priv fn lsp_index_from_read(
     be.snapshots = next_snapshots
     be.nav_by_uri = next_nav_by_uri
     be.uri_by_rel = uri_by_rel.clone()
-    be.has_indexed = true
 }

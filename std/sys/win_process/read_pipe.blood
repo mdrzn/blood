@@ -13,15 +13,6 @@ priv fn win_stdin_mode_of(mode: std.sys.StdinMode, program: str) -> WinStdinMode
     }
 }
 
-priv fn winp_append_pinned_bytes(mut into: std.bytes.Bytes, src_addr: u64, n: u64) {
-    if n == 0u64 { return () }
-    provide { Arena } {
-        let tmp: [u8] = std.slice.new<u8>(n, 0u8)
-        winp_rt_memcpy(winp_slice_u8_ptr(tmp), 0u64, src_addr, 0u64, n)
-        into.push_bytes(tmp)
-    }
-}
-
 priv fn win_spawn_stdout_raw(cmd: std.sys.Command, opts: std.sys.SpawnOptions) -> WinReadPipeChild fails { std.sys.IoError } {
     if !(std.os.target() is .Windows) {
         fail std.sys.io_of(std.os.ENOSYS, cmd.program)
@@ -40,7 +31,8 @@ priv fn win_spawn_stdout_raw(cmd: std.sys.Command, opts: std.sys.SpawnOptions) -
     let group: WinGroupMode = if opts.own_group { WinGroupMode.KillTree } else { WinGroupMode.Ungrouped }
     let console: WinConsoleMode = win_console_for(stdin_mode is WinStdinMode.Inherit, cmd.stdout, cmd.stderr)
     let child: WinChild = try {
-        winp_spawn_child(cmd, iocp, 0u64, 1u64, 2u64, stdin_mode, group, console)?
+        // A byte-mode read can consume a full pipe in one completion and still return short.
+        winp_spawn_child(cmd, iocp, 0u64, 1u64, 2u64, stdin_mode, group, console, WINP_PIPE_BUF_BYTES)?
     } catch {
         e => {
             std.rt.cell_free(entries_ptr)
@@ -133,13 +125,13 @@ priv fn win_read_pipe_until(mut wp: WinReadPipeChild, program: str, mut into: st
                         winp_release_idle_read_pipe(mut wp.child.out_pipe)
                         return 0u64
                     }
-                    winp_append_pinned_bytes(mut into, wp.child.out_pipe.block + WINP_OV_BYTES, transferred.to_u64())
+                    bytes_push_from_raw(mut into, wp.child.out_pipe.block + WINP_OV_BYTES, transferred.to_u64())
                     return transferred.to_u64()
                 } else {
                     let err: u32 = winp_get_last_error()
                     let got: u64 = transferred.to_u64()
                     if got > 0u64 {
-                        winp_append_pinned_bytes(mut into, wp.child.out_pipe.block + WINP_OV_BYTES, got)
+                        bytes_push_from_raw(mut into, wp.child.out_pipe.block + WINP_OV_BYTES, got)
                     }
                     wp.child.out_pipe.closed_eof = true
                     winp_release_idle_read_pipe(mut wp.child.out_pipe)

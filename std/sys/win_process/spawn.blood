@@ -182,14 +182,17 @@ priv fn win_creation_flags(kept_count: u64, is_detached: bool, console: WinConso
     flags
 }
 
+priv const WINP_READ_CHUNK: u32 = std.sys.READ_CHUNK.to_u32()
+
 /// One parent-side overlapped read pipe. `block` is a pinned `cell_alloc` allocation of
-/// `WINP_OV_BYTES + READ_CHUNK` bytes (`OVERLAPPED` at `0..32`, read buffer at `32..`).
+/// `WINP_OV_BYTES + cap` bytes (`OVERLAPPED` at `0..32`, read buffer at `32..`).
 /// Invariant: `block` is never freed while `in_flight` is `true` (its handle may be closed after
 /// bounded cancellation fails, leaving `block` intentionally leaked until the process exits).
 @derive(Copy)
 priv struct WinReadPipe {
     handle: u64,
     block: u64,
+    cap: u32 = WINP_READ_CHUNK,
     in_flight: bool,
     closed_eof: bool,
 }
@@ -546,6 +549,7 @@ priv fn winp_spawn_child(
     stdin_mode: WinStdinMode,
     group: WinGroupMode,
     console: WinConsoleMode,
+    stdout_cap: u32 = WINP_READ_CHUNK,
 ) -> WinChild fails { std.sys.IoError } {
     validate_command(cmd)?
     if cmd.env is .Some(env_entries) {
@@ -605,7 +609,7 @@ priv fn winp_spawn_child(
             std.sys.Stream.Capture => {
                 let (ph, ch): (u64, u64) = winp_make_pipe_pair(WinPipeDir.ParentRead, iocp, out_key, cmd.program)?
                 let blk: u64 = try {
-                    winp_alloc_zeroed(WINP_OV_BYTES + std.sys.READ_CHUNK)?
+                    winp_alloc_zeroed(WINP_OV_BYTES + stdout_cap.to_u64())?
                 } catch {
                     e => {
                         winp_close_handle(ph)
@@ -613,7 +617,7 @@ priv fn winp_spawn_child(
                         fail e
                     },
                 }
-                out_pipe = WinReadPipe { handle: ph, block: blk, in_flight: false, closed_eof: false }
+                out_pipe = WinReadPipe { handle: ph, block: blk, cap: stdout_cap, in_flight: false, closed_eof: false }
                 h_out = ch
                 owns_out = true
             },

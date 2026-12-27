@@ -44,6 +44,39 @@ test "ReadPipeChild reads stdout through hangup and zero-time polls preserve EOF
     }
 }
 
+test "Windows ReadPipeChild and PipeChild preserve ordered lines across a full pipe and a short tail" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        let reader = stdout_test_child("for /L %i in (1,1,4097) do @echo %i abcdef0123456789")?
+        defer std.sys.ReadPipeChild.abort(move reader)
+        let buf = std.bytes.Bytes.new()
+        buf.push_str("prefix\r\n")
+        while reader.read_within(mut buf, 5_000_000_000)? > 0 { () }
+        let expected = std.bytes.Bytes.new()
+        expected.push_str("prefix\r\n")
+        for i in 1..4098u64 { expected.push_str("$i abcdef0123456789\r\n") }
+        assert buf.to_str()? == expected.to_str()?
+
+        // Echo each non-empty line while stdin is still flowing, exercising concurrent capture.
+        let sysroot = win_sysroot()
+        let cmd = std.sys.command("$sysroot\\System32\\findstr.exe")
+        std.sys.arg(mut cmd, ".")
+        cmd.timeout_ns = 5_000_000_000
+        let writer = std.sys.spawn_stdin(cmd)?
+        let error: Option<std.sys.IoError> = try {
+            writer.write_all(buf.view_of())?
+            .None
+        } catch { e => .Some(e) }
+        if error is .Some(e) {
+            std.sys.PipeChild.abort(move writer)
+            fail e
+        }
+        let out = std.sys.PipeChild.close(move writer)?
+        assert out.status is .Code { code: 0 }
+        assert out.stdout == expected.to_str()?
+    }
+}
+
 fn posix_sh_child(script: str) -> std.sys.ReadPipeChild needs { std.sys.Process } fails { std.sys.IoError } {
     let argv: Vec<std.bytes.Bytes> = []
     for word in ["/bin/sh", "-c", script.clone()] {

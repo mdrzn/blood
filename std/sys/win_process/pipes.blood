@@ -289,13 +289,14 @@ priv fn winp_cancel_and_drain_write(
 }
 
 priv fn win_spawn_stdin(cmd: std.sys.Command) -> WinPipeChild fails { std.sys.IoError } {
-    win_spawn_stdin_in(cmd, std.sys.StdinMode.Pipe, WinGroupMode.KillTree, win_console_for(false, cmd.stdout, cmd.stderr))?
+    let console = win_console_for(false, cmd.stdout, cmd.stderr)
+    win_spawn_stdin_in(cmd, .Pipe, .KillTree, console, WINP_PIPE_BUF_BYTES.to_u64())?
 }
 
 priv fn win_spawn_stdin_raw(cmd: std.sys.Command, opts: std.sys.SpawnOptions) -> WinPipeChild fails { std.sys.IoError } {
     let group: WinGroupMode = if opts.own_group { WinGroupMode.KillTree } else { WinGroupMode.Ungrouped }
     let console: WinConsoleMode = win_console_for(false, cmd.stdout, cmd.stderr)
-    win_spawn_stdin_in(cmd, std.sys.StdinMode.Pipe, group, console)?
+    win_spawn_stdin_in(cmd, .Pipe, group, console, WINP_PIPE_BUF_BYTES.to_u64())?
 }
 
 priv fn win_spawn_io(cmd: std.sys.Command, options: std.sys.SpawnOptions) -> WinPipeChild fails { std.sys.IoError } {
@@ -307,10 +308,17 @@ priv fn win_spawn_io(cmd: std.sys.Command, options: std.sys.SpawnOptions) -> Win
         WinGroupMode.Ungrouped
     }
     let console: WinConsoleMode = win_console_for(options.stdin is std.sys.StdinMode.Inherit, cmd.stdout, cmd.stderr)
+    // Keep IoChild.write_some bounded to one WINP_WRITE_CHUNK.
     win_spawn_stdin_in(cmd, options.stdin, group, console)?
 }
 
-priv fn win_spawn_stdin_in(cmd: std.sys.Command, stdin_opt: std.sys.StdinMode, group: WinGroupMode, console: WinConsoleMode) -> WinPipeChild fails { std.sys.IoError } {
+priv fn win_spawn_stdin_in(
+    cmd: std.sys.Command,
+    stdin_opt: std.sys.StdinMode,
+    group: WinGroupMode,
+    console: WinConsoleMode,
+    write_cap: u64 = WINP_WRITE_CHUNK,
+) -> WinPipeChild fails { std.sys.IoError } {
     if !(std.os.target() is .Windows) {
         fail std.sys.io_of(std.os.ENOSYS, cmd.program)
     }
@@ -338,7 +346,7 @@ priv fn win_spawn_stdin_in(cmd: std.sys.Command, stdin_opt: std.sys.StdinMode, g
                 },
             }
             let stdin_block: u64 = try {
-                winp_alloc_zeroed(WINP_OV_BYTES + WINP_WRITE_CHUNK)?
+                winp_alloc_zeroed(WINP_OV_BYTES + write_cap)?
             } catch {
                 e => {
                     winp_close_handle(stdin_parent)
@@ -352,7 +360,7 @@ priv fn win_spawn_stdin_in(cmd: std.sys.Command, stdin_opt: std.sys.StdinMode, g
             stdin_pipe = WinWritePipe {
                 handle: stdin_parent,
                 block: stdin_block,
-                cap: WINP_WRITE_CHUNK,
+                cap: write_cap,
                 in_flight: false,
             }
             WinStdinMode.Pipe { handle: child_end }

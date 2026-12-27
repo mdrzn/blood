@@ -2644,6 +2644,10 @@ pub fn Runner.next<WinId: std.Copy + std.Eq + std.Storable, S: std.Storable, Msg
 }
 
 /// Runs a single dark standard desktop window until closed or `Cmds.quit()` fires.
+/// The first draw does not send a message to `on`. A timer scheduled with `cmds.after(...)`
+/// inside `on` needs a message (such as a button press) to start it. For a clock that starts
+/// when the window opens, declare `sh.every("clock", std.time.millis(200), .Tick)` in the
+/// shell callback passed to `Runner.next`.
 /// Returns `0` on clean exit, `2` if the window could not be opened.
 /// Accepts inline closures or bare named functions (`draw`, `on`).
 @inline

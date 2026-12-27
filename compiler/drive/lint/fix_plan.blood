@@ -720,7 +720,11 @@ priv fn lint_fix_plan_pass(
                         only_exprs: Option.Some(anchor_list),
                     }
                     let planned: Option<blood.find.Plan> = try {
-                        Option.Some(blood.find.plan(es_scope, [frule], Option.Some([0u64]))?)
+                        let comments: blood.find.SuffixComments = match head_fx.rule {
+                            .NeedlessClone | .RedundantSelfCopy => .Keep
+                            _ => .Skip
+                        }
+                        Option.Some(blood.find.plan(es_scope, [frule], .Some([0u64]), comments)?)
                     } catch {
                         blood.find.RewriteFault { .. } => Option<blood.find.Plan>.None
                     }

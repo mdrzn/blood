@@ -264,6 +264,33 @@ test "lint_k2_fix_left matches expression rewrites by symbol, rule, and expr id"
     assert lint_k2_fix_left(report, both) == 0u64
 }
 
+test "lint --fix preserves comments on discarded clone calls" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = blood.drive_core.env_text("TMPDIR")
+        let dir = std.os.temp_dir(if tmp != "" { tmp } else { "/tmp" }, "lint-clone-comment")?
+        defer { let _ = try std.os.remove_all(dir) }
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 10, b: 20, c: 30, d: 40 }, "")?
+        let root = "$dir/app"
+        b2b_put(root, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        let head = "namespace app;\r\npub fn url() -> str {\r\n    \"http://local\" // keep URL\r\n"
+        let tail = "}\r\npub fn count(x: u64) -> u64 { x.clone(\r\n    // keep count\r\n) + 1 }\r\n"
+        b2b_put(root, "lib.blood", "${head}        .clone()\r\n$tail")
+        let inv = CliInvocation {
+            format: .Json,
+            ..b2b_inv("$dir/db", Command.Lint { targets: ["lib.blood"], fix: .Some(.Commit) })
+        }
+        let first = b2b_lint(root, inv, id)
+        assert first.code == 0u8 && first.text.contains("\"sites\": 2")
+        let fixed = b2b_read(root, "lib.blood")
+        assert fixed.starts_with("${head}}\r\n")
+        assert fixed.contains("// keep count\r\n") && fixed.contains("+ 1 }")
+        assert !fixed.contains(".clone(")
+        let again = b2b_lint(root, inv, id)
+        assert again.code == 0u8 && again.text.contains("\"count\":0")
+        assert b2b_read(root, "lib.blood") == fixed
+    }
+}
+
 test "lint --fix expression rewrites preserve embedded LF and CRLF in captured literals and lines" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp_base = blood.drive_core.env_text("TMPDIR")

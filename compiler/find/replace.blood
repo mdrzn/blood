@@ -810,11 +810,41 @@ priv fn guard_adjacent_lparen_edits(
     cur_edits
 }
 
+/// How a rewrite to a single captured receiver handles comments in the discarded suffix.
+@derive(Copy)
+pub enum SuffixComments { Skip, Keep }
+
+/// Preserve only comments beyond the receiver. Its own comments and literals have already
+/// been rendered by the template. Parenthesize if a line comment would swallow later tokens.
+priv fn keep_suffix_comments(
+    body: str, spans: Vec<blood.ingest.ExprSpan>, hit: Hit, lo: u64, hi: u64, eol: str, mut after: str,
+) {
+    if hit.caps.len() != 1 || hit.caps[0].exprs.len() != 1 { return }
+    let recv = hit.caps[0].exprs[0]
+    let .Some((_, end)) = span_of(spans, recv, recv) else { return }
+    if end <= lo || end >= hi { return }
+    let .Some(notes) = collect_comments(body[end..hi]) else { return }
+    if notes.len() == 0 { return }
+    let start = lo
+    while start > 0 && body.byte(start - 1) != '\n' { start -= 1 }
+    let pad = start
+    while pad < lo && (body.byte(pad) == ' ' || body.byte(pad) == '\t') { pad += 1 }
+    let line = "$eol${body[start..pad]}"
+    let tail = std.text.join(notes, line)
+    if same_line_follows(body, hi) {
+        after = "($after $tail$line)"
+    } else {
+        after.push(" $tail")
+    }
+}
+
 /// Plan every rule over `scope`, refusing an absent source span, a moved byte or a cross-rule
 /// overlap. A rule's own contained matches keep the innermost; edits whose `before` comment
 /// multiset is not preserved in `after` move to `Plan.comment_skipped`, and edits dropped by
 /// generic-angle or interpolation finalization count in `Plan.unmapped`.
-pub fn plan(scope: Scope, rules: Vec<Rule>, only: Option<Vec<u64>>) -> Plan fails { RewriteFault } {
+pub fn plan(
+    scope: Scope, rules: Vec<Rule>, only: Option<Vec<u64>>, suffix_comments: SuffixComments = .Skip,
+) -> Plan fails { RewriteFault } {
     let plan = Plan {}
     let ctxs: Vec<DefRewriteCtx> = []
     let interps: Vec<InterpIndex> = []
@@ -954,6 +984,9 @@ pub fn plan(scope: Scope, rules: Vec<Rule>, only: Option<Vec<u64>>) -> Plan fail
                         .Some(name) => fail RewriteFault { why: RewriteWhy.Unfilled { name } }
                         .None => fail RewriteFault { why: RewriteWhy.Unmapped { symbol: f.symbol.clone() } }
                     }
+                }
+                if suffix_comments is .Keep && before.contains("//") {
+                    keep_suffix_comments(body, f.spans, hit, lo, hi, eol, mut after)
                 }
                 let (allowed, allowed_nl) = if after.contains("<") && after.contains(">") {
                     let (cg, cn) = captured_generic_counts(body, f.spans, hit, tpl)

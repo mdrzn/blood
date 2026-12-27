@@ -127,12 +127,13 @@ the checkout).
 `BLOOD_PKG_CACHE` overrides, and rebuildable caches in the active store. `--max-gb 0` clears all
 eligible entries; `--dry-run` only reports.
 
-To clear a store now, delete its `<key>/` folder (or `v1/ws/`); `rm -rf .blood` no longer does it,
-and old `.blood/store*` folders are unused. List stores on Linux/macOS:
+Delete `<key>/` to clear one store or `v1/ws/` for all. Removing `.blood/` no longer clears it.
+List stores on Linux/macOS:
 
 ```sh
 grep -oH '"physical_path":"[^"]*"' ~/.cache/blood/v1/ws/*/origin
 ```
 
-In CI, cache `BLOOD_CACHE_DIR` to restore `objs/` and `v1/pkgs/`; a fresh clone starts with an empty
-store. For now, set `BLOOD_DB` outside the checkout (and restore it) to keep a store across clones.
+On fresh CI runners, cache only `objs/` and `v1/pkgs/` under `BLOOD_CACHE_DIR`. Skip `v1/ws/`.
+On Windows a new directory ID resets the store even at the same path. To reuse a store across
+clones, set and restore `BLOOD_DB` outside the checkout.

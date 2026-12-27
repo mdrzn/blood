@@ -1444,6 +1444,30 @@ test "lsp server: same-batch exit preserves pre-exit action replies and drops po
     assert s.phase is ServerPhase.Exited && s.exit_code == 0u8
 }
 
+test "lsp server: didClose keeps disk diagnostics for the closed URI" {
+    let uri = "file:///w/lib.blood"
+    let s = Server.new("0.0.14")
+    let _ = s.step_batch([
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"${uri}\",\"languageId\":\"blood\",\"version\":1,\"text\":\"fn a() {}\"}}}",
+    ])
+    let _ = s.publish_many([build_publish_diagnostics(uri, .Some(1i64), [lsp_test_diag("editor")])])
+    let replies = server_step_batch_with(
+        mut s, ["{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"${uri}\"}}}"],
+    ) { move action: LspAction =>
+        match move action {
+            .DidClose { uri: closed } => .Diagnostics {
+                batch: [build_publish_diagnostics(closed, .None, [lsp_test_diag("disk")])],
+            }
+            other => null_reply(move other)
+        }
+    }
+    assert replies.len() == 1u64 && replies[0].contains("disk")
+    assert s.published_uris.contains(uri)
+    let cleared = s.clear_stale_diagnostics(Set.new<str>())
+    assert cleared.len() == 1u64 && cleared[0].contains("\"diagnostics\":[]")
+}
+
 test "lsp server: single didClose clear parity and stale versioned diagnostic guard" {
     let uri: str = "file:///w/close.blood"
     let cross: str = "file:///w/cross.blood"

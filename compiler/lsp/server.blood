@@ -15,11 +15,9 @@ priv const MAX_IN_FLIGHT: u64 = 1_024u64
 /// The driver executes each action in exact FIFO order relative to surrounding `LspEvent.Send`
 /// frames and feeds the resulting `LspReply` back into `server_apply`.
 ///
-/// `DidClose` does not emit an eager pre-batch clear; `run_stdio` emits at most one
-/// post-`DidClose` empty `publishDiagnostics` notification after applying the host reply (omitted
-/// when `uri` is already clean or cleared by that reply). Direct `Server.step_batch` drivers should
-/// similarly clear `uri` once after applying the `DidClose` reply (or return an empty unversioned
-/// `LspReply.Diagnostics` entry for `uri`).
+/// After `DidClose`, the host can publish unversioned diagnostics for the file on disk.
+/// `run_stdio` clears the closed URI only when that replacement is absent and the URI still
+/// has diagnostics. Direct `Server.step_batch` drivers should apply the same fallback.
 pub enum LspAction {
     Initialize { root_uri: Option<str>, root_path: Option<str>, encoding: PositionEncoding },
     DidOpen { doc: OpenDoc },
@@ -872,6 +870,15 @@ priv fn action_close_uri(action: LspAction) -> Option<str> {
 }
 
 priv fn apply_after_action(mut s: Server, move reply: LspReply, move close_uri: Option<str>) -> Vec<str> {
+    // A close drops the editor version. A fresh disk result for that URI replaces it.
+    if close_uri is .Some(uri) && reply is .Diagnostics { batch, .. } {
+        for item in batch {
+            if item.version is .None && item.uri == uri {
+                close_uri = .None
+                break
+            }
+        }
+    }
     let out: Vec<str> = server_apply(mut s, move reply)
     if !(s.phase is ServerPhase.Exited) {
         match move close_uri {

@@ -159,9 +159,9 @@ priv fn hc_lock_existing_dir(
 /// between scans (or reach the entry via a retained directory fd or in-flight pathname lookup),
 /// and rollback of the retired rename is best-effort if `name` was recreated concurrently; fully
 /// closing that boundary requires builder coordination in `compiler/drive/std_sysroot/model.blood`.
-/// On Windows (where `DirFd.rename_at_bytes` returns `ENOSYS`), pure `k2-std` roots
-/// (`restore_on_fail == true`) return `.Some(name)` so removal runs in place while `held` stays
-/// locked and fails closed on error. Roots overlapping `pkgs` or `thinlto`
+/// On Windows, pure `k2-std` roots (`restore_on_fail == true`) return `.Some(name)`
+/// so removal runs in place while `held` stays locked and fails closed on error.
+/// Roots overlapping `pkgs` or `thinlto`
 /// (`restore_on_fail == false`) close `held` and `dir` so the Win32 rename is not self-blocked,
 /// retire `name` to `.prune-trash-*` via `hc_retire_owned_dir` (handle-relative, non-replacing
 /// `FileRenameInfo` under `root`), re-verify its `FileId`, and re-acquire locks on the retired

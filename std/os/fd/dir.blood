@@ -461,11 +461,17 @@ pub fn std.os.DirFd.link_at_bytes(old_dir: std.os.DirFd, old_rel: [u8], new_dir:
 }
 
 /// Atomically renames `old_rel` under `old_dir` to `new_rel` under `new_dir` (`renameat(2)`).
+/// On Windows both paths must be relative UTF-8 without NUL, `:`, `..` components, or a terminal
+/// `.` component. Intermediate components can traverse reparse points. The final entry is never
+/// followed. Replacement of an open file requires filesystem support for POSIX rename semantics.
 pub fn std.os.BorrowedDirFd.rename_at_bytes(old_dir: std.os.BorrowedDirFd, old_rel: [u8], new_dir: std.os.BorrowedDirFd, new_rel: [u8])
     needs { std.os.Libc }
     fails { std.os.Errno }
 {
-    if std.os.target() is .Windows | .Wasm { fail std.os.Errno { code: std.os.ENOSYS } }
+    if std.os.target() is .Windows {
+        return win_rename_at(old_dir.raw_fd(), old_rel, new_dir.raw_fd(), new_rel, .Allow)?
+    }
+    if std.os.target() is .Wasm { fail std.os.Errno { code: std.os.ENOSYS } }
     let b1: std.bytes.Bytes = heap_cpath_buf(old_rel)?
     let b2: std.bytes.Bytes = heap_cpath_buf(new_rel)?
     renameat_cpath_raw(old_dir.raw_fd(), cpath_in_bytes(b1, 0u64, old_rel.len)?, new_dir.raw_fd(), cpath_in_bytes(b2, 0u64, new_rel.len)?)?
@@ -473,6 +479,7 @@ pub fn std.os.BorrowedDirFd.rename_at_bytes(old_dir: std.os.BorrowedDirFd, old_r
 }
 
 /// Atomically renames `old_rel` under `old_dir` to `new_rel` under `new_dir` (`renameat(2)`).
+/// See [[std.os.BorrowedDirFd.rename_at_bytes]] for Windows path requirements.
 pub fn std.os.DirFd.rename_at_bytes(old_dir: std.os.DirFd, old_rel: [u8], new_dir: std.os.DirFd, new_rel: [u8])
     needs { std.os.Libc }
     fails { std.os.Errno }

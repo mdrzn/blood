@@ -6,8 +6,7 @@
 /// file's staged descriptor open only until close (across `after_publish` and pre-close
 /// reconciliation, closing promptly with checked `close` so large batches never hit `EMFILE`).
 /// Because POSIX lacks atomic compare-and-rename and atomic identity-conditional
-/// `unlinkat`, writers sharing a checkout must serialize. On Windows and WASM, `std.os.DirFd` has
-/// no handle-relative `rename_at_bytes` (returns `ENOSYS`), so operations fall back to
+/// `unlinkat`, writers sharing a checkout must serialize. On Windows and WASM, this applier uses
 /// ancestor/leaf `lstat` (`checkout_no_symlink_under`) plus full-path `k2_replace_regular_file`
 /// (`std.sys.Fs.write_os`), matching `dev`'s existing Windows write path without handle-relative
 /// confinement against concurrent junction/symlink swaps or `FileId` capture.
@@ -539,10 +538,10 @@ priv fn replace_one_posix(
     }
 }
 
-/// Non-`DirFd` replacement path for Windows and WASM system disks (`DirFd.rename_at_bytes`
-/// returns `ENOSYS` on Windows/WASM). Non-system disks fail closed with `.Unpublished` so
-/// in-memory reads never mix with ambient `std.sys.Fs` checks or writes. Matches
-/// `k2_replace_regular_file` (`Fs.write_os`) plus ancestor/leaf `lstat` checks, and does not
+/// Non-`DirFd` replacement path for Windows and WASM system disks.
+/// Non-system disks fail closed with `.Unpublished` so in-memory reads never mix with
+/// ambient `std.sys.Fs` checks or writes. Matches `k2_replace_regular_file` (`Fs.write_os`)
+/// plus ancestor/leaf `lstat` checks, and does not
 /// provide handle-relative confinement against concurrent junction/symlink swaps between `lstat`
 /// and `write_os` or capture `FileId`.
 priv fn replace_one_fallback(

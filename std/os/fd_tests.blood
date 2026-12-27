@@ -63,6 +63,45 @@ priv fn read_via_fdatsys(raw_dir: i32, path: str, name: str) -> (i32, Result<(i6
     (raw_fd, outcome)
 }
 
+test "DirFd.rename_at_bytes replaces through both open directories after their paths change" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("rename_at")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        std.sys.Fs.create_dir("$root/stage")?
+        std.sys.Fs.create_dir("$root/state")?
+        let src = std.os.DirFd.open_dir("$root/stage")?
+        defer std.os.DirFd.close_quiet(move src)
+        let dst = std.os.DirFd.open_dir("$root/state")?
+        defer std.os.DirFd.close_quiet(move dst)
+        std.sys.Fs.rename("$root/stage", "$root/moved-stage")?
+        std.sys.Fs.rename("$root/state", "$root/moved-state")?
+        std.sys.Fs.create_dir("$root/stage")?
+        std.sys.Fs.create_dir("$root/state")?
+        std.sys.write_text("$root/stage/新.tmp", "decoy")?
+        std.sys.write_text("$root/state/📄.json", "keep")?
+        std.sys.write_text("$root/moved-stage/新.tmp", "new")?
+        std.sys.write_text("$root/moved-state/📄.json", "old")?
+
+        let old = dst.open_file_at("📄.json")?
+        defer std.os.close_quiet(move old)
+        src.rename_at_bytes("新.tmp", dst, "📄.json")?
+        assert !std.sys.Fs.exists("$root/moved-stage/新.tmp")?
+        assert std.sys.Fs.read_text("$root/moved-state/📄.json")? == "new"
+        assert std.sys.Fs.read_text("$root/stage/新.tmp")? == "decoy"
+        assert std.sys.Fs.read_text("$root/state/📄.json")? == "keep"
+        let buf: [u8; 3] = [0; 3]
+        assert old.read(mut buf)? == 3
+        assert std.bytes.eq(buf, b"old")
+
+        let missing = try src.rename_at_bytes("新.tmp", dst, "📄.json")
+        assert missing is .Err(std.os.Errno { code }) && code == std.os.ENOENT
+        dst.borrow_dir().rename_at_bytes("📄.json", dst.borrow_dir(), "x")?
+        assert std.sys.Fs.read_text("$root/moved-state/x")? == "new"
+    }
+}
+
 test "DirFd list_dir_into, fstatat, open_dir_at_nofollow, open_file_at, Fd.read/pread/fstat/lseek and close work inside scope/fork" {
     provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.os.Libc } {
         let root: str = std.os.temp_dir("/tmp", "b2_fdatsys_scope")?
@@ -1512,7 +1551,7 @@ test "BorrowedDirFd borrows DirFd without dismantling linearity and matches *at 
             bd1.link_at_bytes(b"alpha.txt", bmk, b"alpha_link.txt", 0)?
             let st_link: std.sys.CStat = bmk.fstatat("alpha_link.txt", 0)?
             assert std.sys.stat_ino(st_link) == std.sys.stat_ino(st_owned)
-            if std.os.target_os() < 2u8 {
+            if !(std.os.target() is .Wasm) {
                 bmk.rename_at_bytes(b"alpha_link.txt", bd1, b"alpha_moved.txt")?
                 let st_moved: std.sys.CStat = bd1.fstatat("alpha_moved.txt", 0)?
                 assert std.sys.stat_ino(st_moved) == std.sys.stat_ino(st_owned)

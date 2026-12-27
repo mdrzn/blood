@@ -643,107 +643,124 @@ pub fn std.rt.win_rename_at_noreplace(raw_dir: i32, old_rel: [u8], new_rel: [u8]
         if !win_single_leaf_bytes_ok(old_rel) || !win_single_leaf_bytes_ok(new_rel) {
             fail std.os.Errno { code: std.os.EINVAL }
         }
-        let old_str: str = win_rel_bytes_to_str(old_rel)?
-        let new_str: str = win_rel_bytes_to_str(new_rel)?
-        let .Some(old_nt) = std.sys.win_nt_rel_wide(old_str) else {
-            fail std.os.Errno { code: std.os.EINVAL }
-        }
-        let .Some(new_nt) = std.sys.win_nt_rel_wide(new_str) else {
-            fail std.os.Errno { code: std.os.EINVAL }
-        }
-        if old_nt.len() == 0u64 {
-            fail std.os.Errno { code: std.os.EINVAL }
-        }
-        let units: u64 = new_nt.len()
-        while units > 0u64 && new_nt[units - 1u64] == 0u16 {
-            units -= 1u64
-        }
-        if units == 0u64 {
-            fail std.os.Errno { code: std.os.EINVAL }
-        }
-        let name_bytes: u64 = units * 2u64
-        if name_bytes > 65534u64 {
-            fail std.os.Errno { code: std.os.ENAMETOOLONG }
-        }
-        let word_count: u64 = win_rename_info_words(units)
-        let buf_bytes: u64 = word_count * 8u64
-        let pin: WinFdPin = win_fd_pin(raw_dir)?
-        defer win_fd_unpin(move pin)
-        if !(pin.kind is std.os.WinFdKind.Dir) {
-            fail std.os.Errno { code: std.os.ENOTDIR }
-        }
-        let root_handle: u64 = pin.handle
-        let open_opts = NT_OPT_OPEN_REPARSE_POINT
-            | NT_OPT_OPEN_FOR_BACKUP_INTENT
-            | NT_OPT_SYNCHRONOUS_IO_NONALERT
-        let h: u64 = win_nt_open_relative(
-            root_handle,
-            old_nt,
-            WIN_DELETE | WIN_FILE_READ_ATTRIBUTES | WIN_SYNCHRONIZE,
-            NT_FILE_OPEN,
-            open_opts,
-        )?
-        // NTFS unlinks the source entry even with ReplaceIfExists = FALSE when new_rel is another
-        // hardlink to the same file; reject an existing sibling before NtSetInformationFile.
-        let src_meta = match (try win_rename_query_meta(h)) {
-            .Ok(m) => m,
-            .Err(e) => {
-                win_rename_close(h)
-                fail e
-            },
-        }
-        if !(src_meta.kind is .Dir) && src_meta.nlink != 1 {
-            let dst_open = try win_nt_open_relative(
-                root_handle,
-                new_nt,
-                WIN_FILE_READ_ATTRIBUTES | WIN_SYNCHRONIZE,
-                NT_FILE_OPEN,
-                open_opts,
-            )
-            match dst_open {
-                .Ok(h_new) => {
-                    win_rename_close(h_new)
-                    win_rename_close(h)
-                    fail std.os.Errno { code: std.os.EEXIST }
-                },
-                .Err(std.os.Errno { code }) => {
-                    if code != std.os.ENOENT {
-                        win_rename_close(h)
-                        fail std.os.Errno { code }
-                    }
-                },
+        win_rename_at(raw_dir, old_rel, raw_dir, new_rel, .Deny)?
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+/// Accept only names that can stay relative to the caller's directory handle through both NT
+/// operations. In particular, never strip a terminal dot segment or expand a parent via a path.
+priv fn win_rename_relative_path(path: [u8]) -> (Vec<u16>, WinTrailingSep) fails { std.os.Errno } {
+    if path.len() == 0 { fail std.os.Errno { code: std.os.ENOENT } }
+    let rel = win_rel_bytes_to_str(path)?
+    if std.path.file_name_view_in(.Windows, rel) is .None {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    let .Some(wide) = std.sys.win_nt_rel_wide(rel) else {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    let (len, sep) = win_rename_trim_trailing_sep(wide.view_of(), wide.len())
+    wide.truncate(len)
+    (wide, sep)
+}
+
+priv fn win_rename_at(
+    old_dir: i32, old_rel: [u8], new_dir: i32, new_rel: [u8], replace: WinRenameReplace,
+) fails { std.os.Errno } {
+    let (from, src_sep) = win_rename_relative_path(old_rel)?
+    let (to, dst_sep) = win_rename_relative_path(new_rel)?
+    let src_dir = win_fd_pin(old_dir)?
+    defer win_fd_unpin(move src_dir)
+    let dst_dir = win_fd_pin(new_dir)?
+    defer win_fd_unpin(move dst_dir)
+    if !(src_dir.kind is .Dir) || !(dst_dir.kind is .Dir) {
+        fail std.os.Errno { code: std.os.ENOTDIR }
+    }
+    let opts = NT_OPT_OPEN_REPARSE_POINT | NT_OPT_OPEN_FOR_BACKUP_INTENT | NT_OPT_SYNCHRONOUS_IO_NONALERT
+    let access = WIN_FILE_READ_ATTRIBUTES | WIN_SYNCHRONIZE
+    let h = win_nt_open_relative(src_dir.handle, from, WIN_DELETE | access, NT_FILE_OPEN, opts)?
+    defer win_rename_close(h)
+    let src = win_rename_query_meta(h)?
+    if !(src.kind is .Dir) && src_sep is .Present {
+        fail std.os.Errno { code: std.os.ENOTDIR }
+    }
+
+    // NTFS can unlink the source when the destination is another hardlink to it, even with
+    // ReplaceIfExists = FALSE. Check those collisions in both modes and close the probe before
+    // renaming. Only the retained source handle and pinned destination root authorize the move.
+    let decision: WinRenameDecision = if replace is .Deny && (src.kind is .Dir || src.nlink == 1) {
+        .Proceed(.Deny)
+    } else {
+        match (try win_nt_open_relative(dst_dir.handle, to, access, NT_FILE_OPEN, opts)) {
+            .Err(std.os.Errno { code }) => {
+                if code != std.os.ENOENT { fail std.os.Errno { code } }
+                win_rename_decide(src, src_sep, .None, dst_sep, .Distinct)
+            }
+            .Ok(dst) => {
+                defer win_rename_close(dst)
+                if replace is .Deny { fail std.os.Errno { code: std.os.EEXIST } }
+                match win_rename_check_handles(h, src, src_sep, from, dst, to, dst_sep) {
+                    .Decided(d) => d
+                    .Retryable(gle) => .Reject(std.sys.win32_error_to_errno(gle))
+                }
             }
         }
-        let (set_info_fp, rtl_fp): (u64, u64) = std.rt.win_nt_set_info_resolve()
-        let err_code: i32 = if set_info_fp == 0u64 {
-            std.os.ENOSYS
-        } else {
-            provide { std.mem.Arena } {
-                let iosb: [u64] = std.slice.new<u64>(WIN_IOSB_SIZE >> 3u64, 0u64)
-                let buf: [u64] = std.slice.new<u64>(word_count, 0u64)
-                win_pack_rename_info_into(mut buf, root_handle, new_nt.view_of(), units)
-                // `h` is opened with `SYNCHRONIZE | FILE_SYNCHRONOUS_IO_NONALERT`, so
-                // `NtSetInformationFile` completes synchronously with the final `NTSTATUS`.
-                let status: u32 = provide { WinNtSys } {
+    }
+    match decision {
+        .NoOp => return
+        .Reject(code) => fail std.os.Errno { code }
+        .Proceed(policy) => {
+            let allowed: WinRenameReplace = if replace is .Deny { .Deny } else { policy }
+            win_nt_rename_handle(h, src.kind, dst_dir.handle, to, allowed)?
+        }
+    }
+}
+
+/// The source was opened with SYNCHRONIZE | FILE_SYNCHRONOUS_IO_NONALERT, so the status is
+/// final. A filesystem that lacks the extended class can still use the same two handles with
+/// classic rename. Never retry a sharing violation by deleting or reopening either name.
+priv fn win_nt_rename_handle(
+    h: u64, kind: WinRenameKind, root: u64, to: [u16], replace: WinRenameReplace,
+) fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        let (set_info, rtl) = std.rt.win_nt_set_info_resolve()
+        if set_info == 0 { fail std.os.Errno { code: std.os.ENOSYS } }
+        let words = win_rename_info_words(to.len())
+        provide { std.mem.Arena } {
+            let iosb = std.slice.new<u64>(WIN_IOSB_SIZE >> 3, 0)
+            let buf = std.slice.new<u64>(words, 0)
+            win_pack_rename_info_into(mut buf, root, to, to.len())
+            let extended = replace is .Allow
+            loop {
+                let info_class = if extended {
+                    NT_FILE_RENAME_INFORMATION_EX
+                } else {
+                    NT_FILE_RENAME_INFORMATION
+                }
+                let flags: u32 = if extended {
+                    WIN_RENAME_REPLACE | WIN_RENAME_POSIX
+                } else if replace is .Allow && !(kind is .Dir) {
+                    WIN_RENAME_REPLACE
+                } else {
+                    0
+                }
+                buf[WIN_FRI_OFF_FLAGS >> 3] = flags.to_u64()
+                let status = provide { WinNtSys } {
                     WinNtSys.nt_set_information_file(
-                        set_info_fp,
-                        h,
-                        win_fs_u64_ptr(iosb),
-                        win_fs_u64_ptr(buf),
-                        buf_bytes.to_u32(),
-                        NT_FILE_RENAME_INFORMATION,
+                        set_info, h, win_fs_u64_ptr(iosb), win_fs_u64_ptr(buf), (words * 8).to_u32(), info_class,
                     )
                 }
-                if (status & 0x8000_0000u32) == 0u32 {
-                    0
-                } else {
-                    win_nt_err(status, rtl_fp)
+                if (status & 0x8000_0000) == 0 { return }
+                // STATUS_INVALID_INFO_CLASS, INVALID_PARAMETER, INVALID_DEVICE_REQUEST, NOT_SUPPORTED.
+                if extended && (status == 0xC000_0003 || status == 0xC000_000D
+                    || status == 0xC000_0010 || status == 0xC000_00BB)
+                {
+                    extended = false
+                    continue
                 }
+                fail std.os.Errno { code: win_nt_err(status, rtl) }
             }
-        }
-        let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) }
-        if err_code != 0 {
-            fail std.os.Errno { code: err_code }
         }
     } else {
         fail std.os.Errno { code: std.os.ENOSYS }

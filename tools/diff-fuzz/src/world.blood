@@ -611,7 +611,7 @@ priv fn step_header_name(verb: StepVerb) -> str {
 }
 
 /// `--incremental` builds a POSIX-only replacement environment and publishes workspace files via
-/// descriptor-relative `renameat` (`ENOSYS` on Windows and Wasm).
+/// descriptor-relative `renameat`.
 priv fn incremental_host_supported(os: std.os.Os) -> bool {
     os is .Linux | .MacOs
 }

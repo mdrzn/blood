@@ -333,8 +333,14 @@ test "Windows Fs.rename preserves same-file hardlinks and supports case-only ren
         assert nr is .Err(std.os.Errno { code }) && code == std.os.EEXIST
         assert std.sys.Fs.lstat(a_up)?.nlink == 2
         assert std.sys.Fs.lstat(b)?.nlink == 2
-        let ra = try dfd.rename_at_bytes(b"A.TXT", dfd, b"c.txt")
-        assert ra is .Err(std.os.Errno { code }) && code == std.os.ENOSYS
+        dfd.rename_at_bytes("A.TXT", dfd, "b.txt")?
+        assert std.sys.Fs.lstat(a_up)?.nlink == 2
+        dfd.rename_at_bytes("A.TXT", dfd, "a.txt")?
+        assert ren_test_has_exact_name(base, "a.txt")?
+        dfd.rename_at_bytes("a.txt", dfd, "c.txt")?
+        assert ren_test_missing(a)
+        assert std.sys.Fs.lstat(std.path.join(base, "c.txt"))?.file_id() == id_before
+        assert std.sys.Fs.lstat(b)?.nlink == 2
 
         // Single-link same-path and case-only renames (file and directory).
         let foo = std.path.join(base, "foo.txt")
@@ -372,6 +378,52 @@ test "Windows Fs.rename preserves same-file hardlinks and supports case-only ren
             assert std.sys.Fs.lstat(c_lo)?.nlink == 2
             assert std.sys.Fs.lstat(c_hi)?.nlink == 2
         }
+    }
+}
+
+test "Windows DirFd.rename_at_bytes rejects ambiguous paths and preserves both files on sharing violations" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("win_rename_at")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let dir = std.os.DirFd.open_dir(base)?
+        defer std.os.DirFd.close_quiet(move dir)
+        std.sys.Fs.create_dir("$base/sub")?
+        std.sys.write_text("$base/sub/new.tmp", "new")?
+        std.sys.write_text("$base/state", "old")?
+        let empty = try dir.rename_at_bytes("", dir, "state")
+        assert empty is .Err(std.os.Errno { code }) && code == std.os.ENOENT
+        for invalid in [".", "sub/.", "../state", "/state", "C:state", "state:stream", "state\0"] {
+            let src = try dir.rename_at_bytes(invalid, dir, "state")
+            assert src is .Err(std.os.Errno { code }) && code == std.os.EINVAL
+            let dst = try dir.rename_at_bytes("sub/new.tmp", dir, invalid)
+            assert dst is .Err(std.os.Errno { code }) && code == std.os.EINVAL
+        }
+        let bad_utf8: [u8; 1] = [255]
+        let bad = try dir.rename_at_bytes("state", dir, bad_utf8)
+        assert bad is .Err(std.os.Errno { code }) && code == std.os.EINVAL
+        let slash = try dir.rename_at_bytes("sub/new.tmp", dir, "state/")
+        assert slash is .Err(std.os.Errno { code }) && code == std.os.ENOTDIR
+        let over_dir = try dir.rename_at_bytes("state", dir, "sub")
+        assert over_dir is .Err(std.os.Errno { code }) && code == std.os.EISDIR
+        let over_file = try dir.rename_at_bytes("sub", dir, "state")
+        assert over_file is .Err(std.os.Errno { code }) && code == std.os.ENOTDIR
+        for held in ["$base/sub/new.tmp", "$base/state"] {
+            // Share reads and writes but refuse DELETE on one endpoint at a time.
+            let h = RenameReleaseJob.open_raw(held, WIN_GENERIC_READ, 3)
+            assert h != std.os.WIN_INVALID_HANDLE
+            defer win_rename_close(h)
+            let locked = try dir.rename_at_bytes("sub/new.tmp", dir, "state")
+            assert locked is .Err(std.os.Errno { code }) && code == std.os.EACCES
+            assert std.sys.Fs.read_text("$base/sub/new.tmp")? == "new"
+            assert std.sys.Fs.read_text("$base/state")? == "old"
+        }
+        dir.rename_at_bytes("sub/new.tmp", dir, "state")?
+        assert std.sys.Fs.read_text("$base/state")? == "new"
+        dir.rename_at_bytes("state", dir, "sub\\x")?
+        dir.rename_at_bytes("sub/", dir, "moved/")?
+        assert std.sys.Fs.read_text("$base/moved/x")? == "new"
     }
 }
 
@@ -480,6 +532,12 @@ test "Windows Fs.rename treats directory junctions as non-directory links withou
         let j1 = std.path.join(base, "j1")
         let j1_moved = std.path.join(base, "j1_moved")
         std.r#test.make_dir_link(j1, tgt)?
+        let dir = std.os.DirFd.open_dir(base)?
+        defer std.os.DirFd.close_quiet(move dir)
+        dir.rename_at_bytes("j1", dir, "j2")?
+        assert std.sys.Fs.lstat(std.path.join(base, "j2"))?.kind is .Symlink
+        assert std.sys.Fs.read_text(inside)? == "keep"
+        dir.rename_at_bytes("j2", dir, "j1")?
 
         // Dir over junction -> NotDir; junction over dir -> IsDir; trailing slash -> NotDir.
         assert ren_test_err(real_dir, j1) == .Some(.NotDir)

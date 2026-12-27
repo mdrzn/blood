@@ -764,9 +764,9 @@ priv fn update_write_etag_tmp_at(dir: std.os.BorrowedDirFd, pid: u64, body: str)
 /// ancestor of a missing tail, an existing non-regular target, or a symlink at the target, stages
 /// a fresh `O_EXCL` temp file beside it, and renames it into place leaving no temp file behind on
 /// any failure. On POSIX, directory creation and publication stay pinned to the directory
-/// descriptor (`tc_ensure_real_dir_fd` + `rename_at_bytes`). On Windows and Wasm (where
-/// `rename_at_bytes` returns `ENOSYS`), missing directories are created via `tc_ensure_real_dir`
-/// before opening `clean`, and publication re-verifies `clean`'s `FileId` via `open_dir_nofollow`
+/// descriptor (`tc_ensure_real_dir_fd` + `rename_at_bytes`). On Windows and Wasm,
+/// missing directories are created via `tc_ensure_real_dir` before opening `clean`, and
+/// publication re-verifies `clean`'s `FileId` via `open_dir_nofollow`
 /// immediately before falling back to path-based `std.os.rename`, skipping the write (and removing
 /// the temp file) if `FileId` is unavailable or changes.
 priv fn update_write_cached_etag(tc_root: str, ver: str, base_url: str, etag: str) needs { std.os.Libc } {

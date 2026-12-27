@@ -446,10 +446,23 @@ priv fn win_rename_check_dst(
         }
         return .Decided(.Reject(std.sys.win32_error_to_errno(gle)))
     }
+    defer win_rename_close(h_to)
+    win_rename_check_handles(h_from, src_in, src_sep, from_units, h_to, to_units, dst_sep)
+}
+
+/// Both handles are borrowed, opened without following their final reparse points.
+priv fn win_rename_check_handles(
+    h_from: u64,
+    src_in: WinRenameMeta,
+    src_sep: WinTrailingSep,
+    from_units: [u16],
+    h_to: u64,
+    to_units: [u16],
+    dst_sep: WinTrailingSep,
+) -> WinDstProbe {
     let dst = match (try win_rename_query_meta(h_to)) {
         .Ok(m) => m,
         .Err(std.os.Errno { code }) => {
-            win_rename_close(h_to)
             if code == std.os.EACCES {
                 return .Retryable(WIN_ERR_ACCESS_DENIED)
             }
@@ -467,7 +480,6 @@ priv fn win_rename_check_dst(
             same_link = win_rename_probe_same_link(h_from, h_to, src, dst, from_units, to_units)
         }
     }
-    win_rename_close(h_to)
     if same_link is .Unknown(code) && code == std.os.EACCES {
         return .Retryable(WIN_ERR_ACCESS_DENIED)
     }

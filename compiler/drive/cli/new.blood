@@ -210,8 +210,24 @@ priv fn new_needs_shell_quote_in(flavor: std.path.PathFlavor, path: str) -> bool
     false
 }
 
+/// cmd.exe treats single quotes as filename bytes. Use double quotes when both shells
+/// can consume the path literally. Retain the PowerShell form for expansion and glob
+/// characters, including the smart quotes PowerShell recognizes as delimiters.
+priv fn new_shared_windows_quotes(path: str) -> bool {
+    if path == "" || path.starts_with("-") || path.starts_with("~") { return false }
+    let bytes: [u8] = path
+    for b in bytes {
+        if b == '$' || b == '`' || b == '"' || b == '%' || b == '!' ||
+            b == '[' || b == ']' || b == '*' || b == '?' || b < 32 {
+            return false
+        }
+    }
+    !path.contains("“") && !path.contains("”") && !path.contains("„")
+}
+
 priv fn new_shell_quote_in(flavor: std.path.PathFlavor, path: str) -> str {
     if !new_needs_shell_quote_in(flavor, path) { return path.clone() }
+    if flavor is .Windows && new_shared_windows_quotes(path) { return "\"$path\"" }
     let bs: [u8] = path
     let out = std.bytes.Bytes.with_capacity(bs.len() + 4u64)
     out.push_byte('\'')

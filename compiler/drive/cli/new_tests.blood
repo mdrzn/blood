@@ -303,7 +303,8 @@ test "blood new: hyphen-to-underscore derivation, identifier validation, Unicode
         let uni_parent = std.path.join_in(flavor, root, "proj café dir")
         let uni_child = std.path.join_in(flavor, uni_parent, "hello-world")
         let r_uni = new_cli_run(["new", uni_child.clone()], "unused")
-        assert r_uni.code == 0u8 && r_uni.text.contains("cd '$uni_child'")
+        let expected = if flavor is .Windows { "cd \"$uni_child\"" } else { "cd '$uni_child'" }
+        assert r_uni.code == 0u8 && r_uni.text.contains(expected)
         let mf_uni = blood.drive_core.pkg_decode(std.sys.Fs.read_text(std.path.join_in(flavor, uni_child, "package.blood"))?)?
         assert mf_uni.name == "hello_world"
 
@@ -338,10 +339,16 @@ test "blood new: hyphen-to-underscore derivation, identifier validation, Unicode
         let d = "$"
         for meta_path in ["dir with space", "a${d}b", "a`b", "a&b", "a(b)", "a;b"] {
             assert new_next_steps(meta_path, "app", std.path.PathFlavor.Posix, "").contains("  cd '$meta_path'\n")
-            assert new_next_steps(meta_path, "app", std.path.PathFlavor.Windows, ".exe").contains("  cd '$meta_path'\n")
         }
         assert new_next_steps("a'b", "app", std.path.PathFlavor.Posix, "").contains("  cd 'a'\\''b'\n")
-        assert new_next_steps("a'b", "app", std.path.PathFlavor.Windows, ".exe").contains("  cd 'a''b'\n")
+        for path in ["Field Tools\\demo", "O'Brien\\demo", "R&D\\demo", "café (v2)\\demo", "a;b", "a#b", "a{b}"] {
+            let win = new_next_steps(path, "demo", .Windows, ".exe")
+            assert win.contains("  cd \"$path\"\n")
+        }
+        for path in ["a${d}b", "a`b", "a%TEMP%b", "a!b", "a“b"] {
+            assert new_next_steps(path, "app", .Windows, ".exe").contains("  cd '$path'\n")
+        }
+        assert new_shell_quote_in(.Windows, "O'Brien${d}x") == "'O''Brien${d}x'"
 
         // Strict bare-word allowlist, empty / leading '-' quoting, backslash on POSIX,
         // glob/meta chars, and PowerShell Set-Location -LiteralPath for bracketed Windows paths.
@@ -352,7 +359,7 @@ test "blood new: hyphen-to-underscore derivation, identifier validation, Unicode
         assert new_shell_quote_in(std.path.PathFlavor.Posix, "a\\b") == "'a\\b'"
         assert new_shell_quote_in(std.path.PathFlavor.Windows, "C:\\Users\\dev\\my-app") == "C:\\Users\\dev\\my-app"
         assert new_shell_quote_in(std.path.PathFlavor.Posix, "dir/sub_1.0-rc") == "dir/sub_1.0-rc"
-        for special in ["a*b", "a?b", "a#b", "a!b", "~app", "a{b}", "a\"b", "a[1]", "a]b"] {
+        for special in ["a*b", "a?b", "a!b", "~app", "a\"b", "a[1]", "a]b"] {
             let qp = new_shell_quote_in(std.path.PathFlavor.Posix, special)
             let qw = new_shell_quote_in(std.path.PathFlavor.Windows, special)
             assert qp == "'$special'" && qw == "'$special'"
